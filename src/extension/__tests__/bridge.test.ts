@@ -1,0 +1,325 @@
+import { describe, expect, it, vi } from 'vitest';
+import { BridgeConnection, PING_MS, type BridgeSocket } from '../bridge/connection';
+import { parseProgramMessage, type ExtensionMessage } from '../bridge/protocol';
+import { BRIDGE_TOOLS, BridgeSessions, bridgeTools, resultMessage } from '../bridge/sessions';
+import { bridgeSettingsFrom, newBridgeToken, type BridgeSettings } from '@src/store/bridge';
+import type { Controller, Result } from '@src/browser-control';
+
+describe('bridge protocol', () => {
+  it('accepts the program’s messages and fills defaults', () => {
+    expect(parseProgramMessage('{"type":"call","id":"1","session":"s","tool":"read"}')).toEqual({
+      type: 'call',
+      id: '1',
+      session: 's',
+      tool: 'read',
+      args: {},
+      deadlineMs: 30_000,
+    });
+    expect(parseProgramMessage('{"type":"session.open","session":"s"}')).toMatchObject({ client: 'client' });
+  });
+
+  it('drops anything malformed or unknown', () => {
+    for (const frame of ['', 'not json', '[]', '{"type":"eval","code":"x"}', '{"type":"call","id":"1"}', 42]) {
+      expect(parseProgramMessage(frame)).toBeNull();
+    }
+    expect(parseProgramMessage('{"type":"call","id":"1","session":"s","tool":"read","deadlineMs":3600000}')).toBeNull();
+  });
+});
+
+describe('bridge settings', () => {
+  it('makes 43-character base64url tokens and keeps only valid stored values', () => {
+    const token = newBridgeToken();
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(newBridgeToken()).not.toBe(token);
+    expect(bridgeSettingsFrom({ enabled: true, token, port: 50000 })).toEqual({ enabled: true, token, port: 50000 });
+    expect(bridgeSettingsFrom({ enabled: 'yes', token: 'short', port: 80 })).toEqual({
+      enabled: false,
+      token: '',
+      port: 47811,
+    });
+  });
+});
+
+describe('bridge tools', () => {
+  it('offers only reading and moving, with JSON schemas from the layer’s catalogue', () => {
+    const tools = bridgeTools();
+    expect(tools.map(t => t.name).sort()).toEqual([...BRIDGE_TOOLS].sort());
+    for (const tool of tools) expect(tool.inputSchema).toMatchObject({ type: 'object' });
+    expect(tools.map(t => t.name)).not.toContain('click');
+  });
+
+  it('sends the layer’s rendered text, a screenshot’s image, and errors with their code', () => {
+    const ok = { ok: true, text: '<page-content>hi</page-content>', data: { base64: 'AAA' } } as unknown as Result;
+    expect(resultMessage('1', 'screenshot', ok)).toEqual({
+      type: 'result',
+      id: '1',
+      ok: true,
+      content: [
+        { type: 'text', text: '<page-content>hi</page-content>' },
+        { type: 'image', data: 'AAA', mimeType: 'image/png' },
+      ],
+      receipt: undefined,
+    });
+    const bad = {
+      ok: false,
+      text: 'Ref e9 is stale',
+      error: { code: 'STALE_REF', message: 'stale' },
+    } as unknown as Result;
+    expect(resultMessage('2', 'read', bad)).toEqual({
+      type: 'result',
+      id: '2',
+      ok: false,
+      error: { code: 'STALE_REF', message: 'Ref e9 is stale' },
+    });
+  });
+});
+
+function fakeController() {
+  const calls: Array<{ tool: string; args: unknown; signal?: AbortSignal }> = [];
+  let release: (() => void) | null = null;
+  const closed: unknown[] = [];
+  const configs: unknown[] = [];
+  const controller = {
+    createSession(config: unknown) {
+      configs.push(config);
+      const session = {
+        controller,
+        hasTab: (tabId: number) => tabId === 5,
+        setUrlPolicy: vi.fn(async () => {}),
+        async call(tool: string, args: unknown, options: { signal?: AbortSignal } = {}) {
+          calls.push({ tool, args, signal: options.signal });
+          if (tool === 'wait') {
+            await new Promise<void>(resolve => {
+              release = resolve;
+              options.signal?.addEventListener('abort', () => resolve());
+            });
+            return { ok: false, text: 'aborted', error: { code: 'ABORTED', message: 'aborted' } };
+          }
+          return { ok: true, text: `«${tool}»` };
+        },
+      };
+      return session;
+    },
+    async closeSession(session: unknown) {
+      closed.push(session);
+    },
+  };
+  return { controller: controller as unknown as Controller, calls, closed, configs, release: () => release?.() };
+}
+
+function sessions() {
+  const fake = fakeController();
+  const sent: ExtensionMessage[] = [];
+  const clientLists: unknown[] = [];
+  const s = new BridgeSessions({
+    controller: async () => fake.controller,
+    blockedSites: () => ['bank.example.com'],
+    send: m => sent.push(m),
+    onClients: list => clientLists.push(list),
+    now: () => 1,
+  });
+  return { s, sent, fake, clientLists };
+}
+
+describe('BridgeSessions', () => {
+  it('opens a session like an agent session, without human or files, with the blocked sites', async () => {
+    const { s, sent, fake, clientLists } = sessions();
+    await s.handle({ type: 'session.open', session: 'a', client: 'opencode' });
+    expect(sent).toEqual([{ type: 'session.opened', session: 'a' }]);
+    expect(fake.configs[0]).toMatchObject({
+      handover: true,
+      capabilities: [],
+      urlPolicy: { allow: [], deny: [], blocked: ['bank.example.com'] },
+    });
+    expect(clientLists.at(-1)).toEqual([{ session: 'a', client: 'opencode', since: 1 }]);
+    expect(s.owns(5)).toBe(true);
+    expect(s.owns(6)).toBe(false);
+  });
+
+  it('serves the allowed tools and refuses the others and unknown sessions', async () => {
+    const { s, sent, fake } = sessions();
+    await s.handle({ type: 'session.open', session: 'a', client: 'c' });
+    await s.handle({ type: 'call', id: '1', session: 'a', tool: 'read', args: { x: 1 }, deadlineMs: 1000 });
+    await s.handle({ type: 'call', id: '2', session: 'a', tool: 'click', args: {}, deadlineMs: 1000 });
+    await s.handle({ type: 'call', id: '3', session: 'b', tool: 'read', args: {}, deadlineMs: 1000 });
+    expect(fake.calls.map(c => c.tool)).toEqual(['read']);
+    expect(sent.slice(1)).toEqual([
+      { type: 'result', id: '1', ok: true, content: [{ type: 'text', text: '«read»' }], receipt: undefined },
+      expect.objectContaining({ id: '2', ok: false, error: expect.objectContaining({ code: 'TOOL_NOT_AVAILABLE' }) }),
+      expect.objectContaining({ id: '3', ok: false, error: expect.objectContaining({ code: 'SESSION_UNKNOWN' }) }),
+    ]);
+  });
+
+  it('aborts a call on cancel and on session close, and closes the layer session', async () => {
+    const { s, sent, fake } = sessions();
+    await s.handle({ type: 'session.open', session: 'a', client: 'c' });
+    const running = s.handle({ type: 'call', id: '1', session: 'a', tool: 'wait', args: {}, deadlineMs: 60_000 });
+    await Promise.resolve();
+    await s.handle({ type: 'cancel', id: '1' });
+    await running;
+    expect(fake.calls[0].signal?.aborted).toBe(true);
+    expect(sent.at(-1)).toMatchObject({ id: '1', ok: false, error: { code: 'CANCELLED' } });
+
+    const second = s.handle({ type: 'call', id: '2', session: 'a', tool: 'wait', args: {}, deadlineMs: 60_000 });
+    await Promise.resolve();
+    await s.handle({ type: 'session.close', session: 'a' });
+    await second;
+    expect(fake.calls[1].signal?.aborted).toBe(true);
+    expect(fake.closed).toHaveLength(1);
+    expect(s.owns(5)).toBe(false);
+  });
+
+  it('ends a call at its deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const { s, sent } = sessions();
+      await s.handle({ type: 'session.open', session: 'a', client: 'c' });
+      const running = s.handle({ type: 'call', id: '1', session: 'a', tool: 'wait', args: {}, deadlineMs: 500 });
+      await vi.advanceTimersByTimeAsync(600);
+      await running;
+      expect(sent.at(-1)).toMatchObject({ id: '1', ok: false, error: { code: 'CANCELLED' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+class FakeSocket implements BridgeSocket {
+  readyState = 0;
+  sent: unknown[] = [];
+  closedWith: number | null = null;
+  onopen: BridgeSocket['onopen'] = null;
+  onmessage: BridgeSocket['onmessage'] = null;
+  onclose: BridgeSocket['onclose'] = null;
+  onerror: BridgeSocket['onerror'] = null;
+  constructor(readonly url: string) {}
+  send(data: string) {
+    this.sent.push(JSON.parse(data));
+  }
+  close(code = 1000) {
+    this.closedWith = code;
+    this.readyState = 3;
+  }
+  open() {
+    this.readyState = 1;
+    this.onopen?.({});
+  }
+  receive(message: object) {
+    this.onmessage?.({ data: JSON.stringify(message) });
+  }
+  drop(code: number) {
+    this.readyState = 3;
+    this.onclose?.({ code, reason: '' });
+  }
+}
+
+function connection(settings: BridgeSettings) {
+  const sockets: FakeSocket[] = [];
+  const statuses: unknown[] = [];
+  const handled: unknown[] = [];
+  let current = settings;
+  const sessionsStub = {
+    handle: async (m: unknown) => void handled.push(m),
+    closeAll: vi.fn(async () => {}),
+  } as unknown as BridgeSessions;
+  const c = new BridgeConnection({
+    settings: async () => current,
+    sessions: sessionsStub,
+    tools: () => [{ name: 'read', description: 'Read', inputSchema: { type: 'object' }, readOnly: true }],
+    socket: url => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket;
+    },
+    status: s => statuses.push(s),
+    extensionVersion: '0.3.0',
+    browser: 'chrome',
+  });
+  return { c, sockets, statuses, handled, sessionsStub, set: (s: BridgeSettings) => (current = s) };
+}
+
+const TOKEN = 'a'.repeat(43);
+
+describe('BridgeConnection', () => {
+  it('stays off until enabled with a token', async () => {
+    const { c, sockets, statuses } = connection({ enabled: false, token: TOKEN, port: 47811 });
+    await c.sync();
+    expect(sockets).toHaveLength(0);
+    expect(statuses).toEqual([{ state: 'off' }]);
+  });
+
+  it('says hello with the token and tools, serves messages after welcome, and answers pings', async () => {
+    const { c, sockets, statuses, handled } = connection({ enabled: true, token: TOKEN, port: 50000 });
+    await c.sync();
+    const socket = sockets[0];
+    expect(socket.url).toBe('ws://127.0.0.1:50000/bridge');
+    socket.open();
+    expect(socket.sent[0]).toMatchObject({ type: 'hello', protocol: 1, token: TOKEN, browser: 'chrome' });
+    socket.receive({ type: 'session.open', session: 's' });
+    expect(handled).toHaveLength(0);
+    socket.receive({ type: 'welcome', protocol: 1 });
+    expect(c.connected).toBe(true);
+    expect(statuses.at(-1)).toEqual({ state: 'connected' });
+    socket.receive({ type: 'session.open', session: 's' });
+    socket.receive({ type: 'ping' });
+    expect(handled).toHaveLength(1);
+    expect(socket.sent.at(-1)).toEqual({ type: 'pong' });
+  });
+
+  it('pings while connected', async () => {
+    vi.useFakeTimers();
+    try {
+      const { c, sockets } = connection({ enabled: true, token: TOKEN, port: 47811 });
+      await c.sync();
+      sockets[0].open();
+      sockets[0].receive({ type: 'welcome', protocol: 1 });
+      await vi.advanceTimersByTimeAsync(PING_MS + 10);
+      expect(sockets[0].sent.at(-1)).toEqual({ type: 'ping' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries with a growing pause when the program is not running', async () => {
+    vi.useFakeTimers();
+    try {
+      const { c, sockets, statuses } = connection({ enabled: true, token: TOKEN, port: 47811 });
+      await c.sync();
+      sockets[0].drop(1006);
+      expect(statuses.at(-1)).toEqual({ state: 'unreachable' });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sockets).toHaveLength(2);
+      sockets[1].drop(1006);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sockets).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sockets).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops trying when refused, until the settings change', async () => {
+    const { c, sockets, statuses, sessionsStub, set } = connection({ enabled: true, token: TOKEN, port: 47811 });
+    await c.sync();
+    sockets[0].open();
+    sockets[0].drop(4401);
+    expect(statuses.at(-1)).toEqual({ state: 'refused', detail: 'token' });
+    expect(sessionsStub.closeAll).toHaveBeenCalled();
+    await c.sync();
+    expect(sockets).toHaveLength(1);
+    set({ enabled: true, token: 'b'.repeat(43), port: 47811 });
+    await c.sync();
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('closes the socket when the bridge is turned off', async () => {
+    const { c, sockets, statuses, set } = connection({ enabled: true, token: TOKEN, port: 47811 });
+    await c.sync();
+    sockets[0].open();
+    set({ enabled: false, token: TOKEN, port: 47811 });
+    await c.sync();
+    expect(sockets[0].closedWith).toBe(1000);
+    expect(statuses.at(-1)).toEqual({ state: 'off' });
+  });
+});

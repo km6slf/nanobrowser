@@ -12,6 +12,7 @@ import { ShortcutsSection } from './ShortcutsSection';
 import { MemorySection } from './MemorySection';
 import { DataSection } from './DataSection';
 import { AboutSection } from './AboutSection';
+import { BridgeSection } from './BridgeSection';
 import { Logo } from '@src/ui/icons';
 import { websiteUrl } from '@src/ui/links';
 
@@ -21,6 +22,7 @@ const SECTIONS: Array<{ id: string; label: MessageKey; render: () => JSX.Element
   { id: 'permissions', label: 'settings.nav.permissions', render: () => <PermissionsSection /> },
   { id: 'shortcuts', label: 'settings.nav.shortcuts', render: () => <ShortcutsSection /> },
   { id: 'memory', label: 'settings.nav.memory', render: () => <MemorySection /> },
+  { id: 'outside-agents', label: 'settings.nav.bridge', render: () => <BridgeSection /> },
   { id: 'data', label: 'settings.nav.data', render: () => <DataSection /> },
   { id: 'about', label: 'settings.nav.about', render: () => <AboutSection /> },
 ];

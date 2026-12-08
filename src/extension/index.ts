@@ -1,5 +1,7 @@
 // The product's wiring in the service worker. Listener registration stays synchronous at worker start.
 import './panel';
+// The MCP bridge for outside agents (nanobrowser#381); off until the user turns it on.
+import './bridge';
 import { addFirstShortcuts } from './first-run';
 import { listenForPanels } from './panel-port';
 import { RunManager } from './run-manager';
