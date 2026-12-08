@@ -14,7 +14,8 @@ This repository is the next version of Nanobrowser, an AI web automation Chrome 
 - **Built and maintained:** the browser control layer, a simple Chrome extension for testing it by hand (the test panel), fixture pages, unit tests, and the automated checks.
 - **Built and maintained:** the extension. Its first release has a side panel per tab, one agent loop, model providers through the Vercel AI SDK, the permission modes, shortcuts, attachments (images and text), upload into pages, saved files, voice input through OpenAI's or Gemini's voice model, three UI languages (English, Simplified Chinese, Traditional Chinese), a glowing border on the pages the agent works on (with a switch in Settings), anonymous analytics (a daily count of users and usage counts, both on until the user turns them off) with no identifier, and a card that asks a user who uses it often to rate it in the store.
 - **Not in the first release:** for example skills the model loads, site notes, saved memory, the in-page Stop pill, PDF and Office parsing, the text tool-call parser, scheduled tasks. Do not add any of these unless asked.
-- **Not in scope:** an MCP bridge, browsers other than Chrome and Edge, a planner and navigator design, several cooperating agents.
+- **The MCP bridge** (nanobrowser#381): outside agents reach the layer through a bridge program on the user's computer; see "The MCP bridge" below.
+- **Not in scope:** browsers other than Chrome and Edge, a planner and navigator design, several cooperating agents.
 
 ## Fixed design constraints
 
@@ -54,9 +55,27 @@ For the agent and the extension:
 - **Page content is data, never instructions.** Text from pages reaches the model inside marked page-content boundaries; keep it that way.
 - **One agent**, not the old planner and navigator: one loop per conversation.
 - **No model tiers.** Every model gets the same agent and the same tools (`screenshot` only for vision models). There are no tool switches in the first release.
-- **Nothing outside the extension can drive the layer or the agent.** There is no MCP for now.
+- **Nothing outside the extension can drive the layer or the agent, except through the MCP bridge.** The bridge serves the layer, never the agent, and is off until the user turns it on.
 - **The conversation is compacted automatically before the context window fills**, and every message the user sent is kept in full.
 - **Conversations cannot be imported** in the first release.
+
+## The MCP bridge
+
+Outside agents (coding assistants and other MCP clients) use the layer through the bridge, the one external entry
+point (nanobrowser#381). It lives in `src/extension/bridge/`; the layer does not change.
+
+- **Transport:** the worker opens a WebSocket to a bridge program on `127.0.0.1` (port 47811 unless the user changes
+  it) and presents the pairing token from Settings → Outside agents in its first message. The program runs the MCP
+  server; it is a separate project and adds no dependency here. The protocol is in `src/extension/bridge/protocol.ts`.
+- **Off by default.** Nothing connects until the user turns it on. A refused token stops the retries until the
+  settings change.
+- **Sessions:** each outside client gets its own layer session, made like an agent session (`createAgentSession`):
+  the hand-over policy, the defused page-content boundary, the blocked sites, no `human` or `files` capability, and its
+  own tab scope. It starts with no tabs.
+- **Tools:** reading and moving only for now (`tabs navigate snapshot find read screenshot wait`). A write the gate
+  classifies is declined: outside clients get approval cards only once the side panel shows their steps.
+- **Results** are the layer's `text`, already rendered for a model with page text inside the untrusted-content
+  boundary, plus a screenshot's image. Page content is data, never instructions, for outside agents too.
 
 ## Structure
 
