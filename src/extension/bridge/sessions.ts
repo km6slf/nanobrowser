@@ -110,7 +110,7 @@ export class BridgeSessions {
       case 'session.open':
         return this.#open(message.session, message.client);
       case 'session.close':
-        return this.#close(message.session, true);
+        return this.#close(message.session);
       case 'call':
         return this.#call(message);
       case 'cancel':
@@ -123,7 +123,7 @@ export class BridgeSessions {
 
   /** The connection is gone: every call is aborted and every session closed. */
   async closeAll(): Promise<void> {
-    await Promise.all([...this.#entries.keys()].map(id => this.#close(id, false)));
+    await Promise.all([...this.#entries.keys()].map(id => this.#close(id)));
   }
 
   async #open(id: string, client: string): Promise<void> {
@@ -137,7 +137,7 @@ export class BridgeSessions {
     this.deps.send({ type: 'session.opened', session: id });
   }
 
-  async #close(id: string, reply: boolean): Promise<void> {
+  async #close(id: string): Promise<void> {
     const entry = this.#entries.get(id);
     for (const [callId, call] of this.#calls) if (call.session === id) this.#end(callId, call);
     if (entry) {
@@ -146,7 +146,6 @@ export class BridgeSessions {
       const opened = await entry.conversation?.catch(() => null);
       if (opened) await this.deps.host.close(opened.conversationId).catch(() => undefined);
     }
-    if (reply) this.deps.send({ type: 'session.closed', session: id });
   }
 
   #end(callId: string, call: Call): void {

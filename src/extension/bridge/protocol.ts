@@ -67,7 +67,6 @@ export type ExtensionMessage =
   | { type: 'ping' }
   | { type: 'pong' }
   | { type: 'session.opened'; session: string }
-  | { type: 'session.closed'; session: string }
   | { type: 'progress'; id: string; state: 'awaiting_user'; card: 'approve' | 'user_step' }
   | { type: 'result'; id: string; ok: true; content: ResultContent[]; receipt?: unknown }
   | { type: 'result'; id: string; ok: false; error: { code: string; message: string } };

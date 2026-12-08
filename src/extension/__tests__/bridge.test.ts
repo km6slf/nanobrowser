@@ -210,7 +210,6 @@ describe('BridgeSessions', () => {
     expect(sent.at(-1)).toMatchObject({ id: '1', ok: false, error: { code: 'CANCELLED' } });
     await s.handle({ type: 'session.close', session: 'a' });
     expect(fake.closed).toEqual(['c1']);
-    expect(sent.at(-1)).toEqual({ type: 'session.closed', session: 'a' });
   });
 
   it('opens a new conversation after the user deleted the old one', async () => {
