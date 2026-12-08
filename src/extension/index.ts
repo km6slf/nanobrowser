@@ -1,10 +1,9 @@
 // The product's wiring in the service worker. Listener registration stays synchronous at worker start.
 import './panel';
-// The MCP bridge for outside agents (nanobrowser#381); off until the user turns it on.
-import './bridge';
 import { addFirstShortcuts } from './first-run';
 import { listenForPanels } from './panel-port';
 import { RunManager } from './run-manager';
+import { startBridge } from './bridge';
 import { listenForSelections } from './selection';
 import { upgradeFromOldVersion } from './upgrade';
 import { analyticsReady, listenForSwitches, recordInstall } from './analytics';
@@ -16,6 +15,8 @@ import { DATA_REQUEST } from '@src/ui/protocol';
 export const runManager = new RunManager();
 listenForPanels(runManager);
 listenForSelections(runManager);
+// The MCP bridge for outside agents (nanobrowser#381); off until the user turns it on.
+startBridge(runManager);
 // The watchdog alarm only wakes the worker; starting it is what restores an unfinished run.
 // The welcome page and the first shortcut on install. Unattended check builds are installed on every run, so they
 // skip both.

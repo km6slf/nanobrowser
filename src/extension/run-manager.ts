@@ -75,6 +75,16 @@ export interface PanelConnection {
   unsubscribe?: () => void;
 }
 
+/** What an outside agent's bridge hears from its conversation (src/extension/bridge). */
+export interface OutsideHooks {
+  /** The user pressed Stop, or Cancel on Chrome's debugger bar: the pending calls end. */
+  stopped(): void;
+  /** A card opened or closed for the agent's tabs. */
+  waiting(open: boolean): void;
+  /** The conversation was deleted: the agent's next call opens a new one. */
+  ended(): void;
+}
+
 interface ActiveRun {
   runId: string;
   controller: AbortController;
@@ -106,6 +116,8 @@ export class RunManager {
    * until a panel has them, so a second restart before that does not lose them.
    */
   #returned = new Map<string, QueuedMessage[]>();
+  /** Conversations an outside agent works in through the MCP bridge; no loop runs in them while it is connected. */
+  #outside = new Map<string, OutsideHooks>();
 
   constructor() {
     this.scope = new TabScope({
@@ -192,6 +204,7 @@ export class RunManager {
    */
   #stop(conversationId: string): void {
     this.#runs.get(conversationId)?.controller.abort();
+    this.#outside.get(conversationId)?.stopped();
     this.broker.withdrawAll(conversationId);
     const returned = this.#queues.get(conversationId)?.splice(0) ?? [];
     this.#emitQueue(conversationId, returned);
@@ -204,6 +217,15 @@ export class RunManager {
 
   /** A card opened or closed: the run waits for the user while one is open. */
   async #waiting(conversationId: string, open: boolean): Promise<void> {
+    const outside = this.#outside.get(conversationId);
+    if (outside) {
+      outside.waiting(open);
+      const prompt = this.broker.promptsOf(conversationId).at(-1);
+      if (open && prompt && !(await this.#inView(conversationId))) {
+        await notifyNeeds(prompt, (await this.scope.tabsOf(conversationId))[0]);
+      }
+      return;
+    }
     const record = this.#records.get(conversationId);
     if (!record || !this.#runs.has(conversationId)) return;
     // The card a run waits on is kept in its record, so a restart knows what to open again. The hand-over's own record,
@@ -299,6 +321,45 @@ export class RunManager {
     const session = this.#sessions.get(conversationId);
     this.#sessions.delete(conversationId);
     if (session) await (await controllerReady).closeSession(session);
+  }
+
+  /**
+   * An outside agent's conversation (the MCP bridge, nanobrowser#381): a task in Recent tasks named for the client, in
+   * Ask mode, whose layer session the bridge drives. The tabs it opens join the conversation, so its panel shows the
+   * agent's steps and the write cards the permission policy asks for, and Stop ends the pending call. Its session has
+   * neither the `human` nor the `files` capability: hand-overs come back to the agent as the user's step.
+   */
+  async openOutside(client: string, hooks: OutsideHooks): Promise<{ conversationId: string; session: Session }> {
+    const controller = await controllerReady;
+    await this.permissions.ready();
+    const conversation = await createConversation({ mode: 'ask', title: titleFrom(client) });
+    const conversationId = conversation.id;
+    this.#modes.set(conversationId, conversation.mode);
+    this.#outside.set(conversationId, hooks);
+    const session = createAgentSession(controller, {
+      capabilities: [],
+      decideWrite: question => this.permissions.decide(this.#modes.get(conversationId) ?? 'ask', question),
+      urlPolicy: { allow: [], deny: [], blocked: this.permissions.blockedSites() },
+      onTabJoined: (tabId, how) => {
+        if (how === 'shared') return;
+        void this.scope.add(conversationId, tabId, 'agent').catch(() => undefined);
+      },
+    });
+    this.#sessions.set(conversationId, session);
+    return { conversationId, session };
+  }
+
+  /** The outside agent left: its cards are withdrawn and its session closed; the conversation stays in history. */
+  async closeOutside(conversationId: string): Promise<void> {
+    if (!this.#outside.delete(conversationId)) return;
+    this.broker.withdrawAll(conversationId);
+    this.#modes.delete(conversationId);
+    await this.#closeSession(conversationId);
+  }
+
+  /** A step of an outside agent, as a note in its conversation. */
+  noteOutside(conversationId: string, text: string): void {
+    if (this.#outside.has(conversationId)) void this.#notice(conversationId, text, 'info').catch(() => undefined);
   }
 
   isRunning(conversationId: string): boolean {
@@ -755,6 +816,12 @@ export class RunManager {
    * that only showed it, opened from Recent tasks, goes back to its tab's own conversation.
    */
   async #delete(conversationId: string, closeAgentTabs: boolean): Promise<void> {
+    const outside = this.#outside.get(conversationId);
+    if (outside) {
+      outside.stopped();
+      await this.closeOutside(conversationId);
+      outside.ended();
+    }
     const run = this.#runs.get(conversationId);
     if (run) {
       run.controller.abort();
@@ -813,6 +880,11 @@ export class RunManager {
     let conversation: Conversation | undefined;
     if (command.conversationId) {
       conversation = await getConversation(command.conversationId);
+      // An outside agent works in this conversation: its session is the agent's until it leaves.
+      if (conversation && this.#outside.has(conversation.id)) {
+        this.journal.direct(conversation.id, connection.sink, { type: 'error', message: 'bridge.inUse' });
+        return;
+      }
       if (conversation && !(await this.#takeUp(connection, conversation.id))) return;
     }
     if (!conversation) {

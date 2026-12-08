@@ -492,5 +492,6 @@
   "bridge.refused.token": "It has a different token: pair it again with the token above.",
   "bridge.refused.extension": "It is paired with another browser or extension.",
   "bridge.clients": "Agents connected: {names}.",
-  "bridge.rules": "Outside agents can open tabs, move between pages and read them. They cannot submit, pay, delete or type yet. Page content reaches them marked as untrusted, as it reaches Nanobrowser's agent, and blocked sites stay blocked."
+  "bridge.rules": "Outside agents can open tabs, read pages and act on them under the same rules as Nanobrowser's agent. Each one works in its own task in Recent tasks, in Ask mode: steps that need your approval wait for you in that task's side panel, and Stop ends them. Payments, passwords and sign-ins stay your own steps. Page content reaches them marked as untrusted, and blocked sites stay blocked.",
+  "bridge.inUse": "An outside agent is working in this task. Start a new task, or delete this one to end its session."
 }

@@ -1,16 +1,37 @@
-// The MCP bridge's sessions: each outside client the bridge program connects gets its own layer session, made like an
-// agent session (the hand-over policy, the defused page-content boundary, the blocked sites), with no `human` or
-// `files` capability and its own tab scope. It starts with no tabs: the client opens one with `tabs`.
-// Phase 1 of nanobrowser#381 serves read-only tools and moving between pages; a write the gate classifies is
-// declined, because outside clients get approval cards only once the side panel shows them (phase 2).
-import { argsJsonSchema, TOOL_SPECS } from '@src/browser-control';
-import type { Controller, Result, ScreenshotData, Session, UserPrompt } from '@src/browser-control';
-import { createAgentSession } from '../agent-session';
+// The MCP bridge's sessions. Each outside client the bridge program connects works in its own conversation, opened
+// by the RunManager at the client's first call: a task in Recent tasks named for the client, in Ask mode, with a layer
+// session made like an agent session (the hand-over policy, the defused page-content boundary, the blocked sites) but
+// without the `human` or `files` capability. A write the permission policy asks about becomes a card in that
+// conversation's panel; while it waits, the call's deadline is extended and the program is told. Stop in the panel
+// ends the client's pending calls.
+import { TOOL_SPECS, argsJsonSchema, isReadOnly, toolSpec } from '@src/browser-control';
+import type { Result, ScreenshotData, Session } from '@src/browser-control';
+import type { OutsideHooks } from '../run-manager';
+import { BRIDGE_MAX_DEADLINE_MS } from './protocol';
 import type { BridgeTool, ExtensionMessage, ProgramMessage, ResultContent } from './protocol';
 import type { BridgeClient } from '@src/store/bridge';
 
-/** The tools outside clients may call: reading, and moving between pages and tabs, which never ask. */
-export const BRIDGE_TOOLS: readonly string[] = ['tabs', 'navigate', 'snapshot', 'find', 'read', 'screenshot', 'wait'];
+/**
+ * The tools outside clients may call: the catalogue without `ask_user` (the client asks its own user) and `upload`
+ * (no `files` capability).
+ */
+export const BRIDGE_TOOLS: readonly string[] = [
+  'tabs',
+  'navigate',
+  'snapshot',
+  'find',
+  'read',
+  'screenshot',
+  'wait',
+  'click',
+  'set',
+  'fill_form',
+  'type',
+  'press',
+  'hover',
+  'scroll',
+  'handle_dialog',
+];
 
 /** The tool list sent to the bridge program, from the layer's own catalogue. */
 export function bridgeTools(): BridgeTool[] {
@@ -21,12 +42,6 @@ export function bridgeTools(): BridgeTool[] {
     readOnly: spec.readOnly === true,
   }));
 }
-
-/** Prompts for tabs a bridge session holds: until the side panel shows them (phase 2), every write is declined. */
-export const BRIDGE_PROMPT: UserPrompt = {
-  confirm: async () => 'decline',
-  ask: async () => ({ outcome: 'cancel' }),
-};
 
 /** A layer result as the bridge sends it: the text the layer rendered for a model, and a screenshot's image. */
 export function resultMessage(id: string, tool: string, result: Result): ExtensionMessage {
@@ -44,9 +59,22 @@ export function resultMessage(id: string, tool: string, result: Result): Extensi
   return { type: 'result', id, ok: true, content, receipt: result.receipt };
 }
 
+/** The note a step leaves in the client's conversation: who, what, and the purpose the client gave. */
+export function stepNote(client: string, tool: string, args: Record<string, unknown>): string {
+  const intent = typeof args.intent === 'string' ? args.intent.replace(/\s+/g, ' ').trim().slice(0, 200) : '';
+  const action = tool === 'tabs' && typeof args.action === 'string' ? `tabs ${args.action}` : tool;
+  return intent ? `${client} · ${action}: ${intent}` : `${client} · ${action}`;
+}
+
+/** What the bridge needs from the RunManager. */
+export interface BridgeHost {
+  open(client: string, hooks: OutsideHooks): Promise<{ conversationId: string; session: Session }>;
+  close(conversationId: string): Promise<void>;
+  note(conversationId: string, text: string): void;
+}
+
 export interface BridgeSessionDeps {
-  controller: () => Promise<Controller>;
-  blockedSites: () => string[];
+  host: BridgeHost;
   send: (message: ExtensionMessage) => void;
   /** Called when the list of connected clients changes, for the settings page. */
   onClients?: (clients: BridgeClient[]) => void;
@@ -54,21 +82,24 @@ export interface BridgeSessionDeps {
 }
 
 interface Entry {
-  session: Session;
   client: BridgeClient;
+  /** The client's conversation, opened at its first call; null again after the user deletes it. */
+  conversation: Promise<{ conversationId: string; session: Session }> | null;
+}
+
+interface Call {
+  session: string;
+  deadlineMs: number;
+  abort: AbortController;
+  timer: ReturnType<typeof setTimeout>;
+  stopped: boolean;
 }
 
 export class BridgeSessions {
   #entries = new Map<string, Entry>();
-  #calls = new Map<string, { abort: AbortController; session: string }>();
+  #calls = new Map<string, Call>();
 
   constructor(private readonly deps: BridgeSessionDeps) {}
-
-  /** Whether a bridge session holds the tab, so its prompts come to the bridge. */
-  owns(tabId: number): boolean {
-    for (const entry of this.#entries.values()) if (entry.session.hasTab(tabId)) return true;
-    return false;
-  }
 
   clients(): BridgeClient[] {
     return [...this.#entries.values()].map(e => e.client);
@@ -90,29 +121,17 @@ export class BridgeSessions {
     }
   }
 
-  /** The blocked-site list changed: every open session gets it at once. */
-  async refreshPolicies(): Promise<void> {
-    const blocked = this.deps.blockedSites();
-    await Promise.all(
-      [...this.#entries.values()].map(e => e.session.setUrlPolicy({ allow: [], deny: [], blocked }).catch(() => {})),
-    );
-  }
-
   /** The connection is gone: every call is aborted and every session closed. */
   async closeAll(): Promise<void> {
-    for (const call of this.#calls.values()) call.abort.abort();
     await Promise.all([...this.#entries.keys()].map(id => this.#close(id, false)));
   }
 
   async #open(id: string, client: string): Promise<void> {
     if (!this.#entries.has(id)) {
-      const controller = await this.deps.controller();
-      const session = createAgentSession(controller, {
-        capabilities: [],
-        urlPolicy: { allow: [], deny: [], blocked: this.deps.blockedSites() },
-        decideWrite: () => ({ decision: 'ask', canRemember: false }),
+      this.#entries.set(id, {
+        client: { session: id, client, since: (this.deps.now ?? Date.now)() },
+        conversation: null,
       });
-      this.#entries.set(id, { session, client: { session: id, client, since: (this.deps.now ?? Date.now)() } });
       this.deps.onClients?.(this.clients());
     }
     this.deps.send({ type: 'session.opened', session: id });
@@ -120,18 +139,50 @@ export class BridgeSessions {
 
   async #close(id: string, reply: boolean): Promise<void> {
     const entry = this.#entries.get(id);
-    for (const [callId, call] of this.#calls) {
-      if (call.session === id) {
-        call.abort.abort();
-        this.#calls.delete(callId);
-      }
-    }
+    for (const [callId, call] of this.#calls) if (call.session === id) this.#end(callId, call);
     if (entry) {
       this.#entries.delete(id);
       this.deps.onClients?.(this.clients());
-      await entry.session.controller.closeSession(entry.session).catch(() => {});
+      const opened = await entry.conversation?.catch(() => null);
+      if (opened) await this.deps.host.close(opened.conversationId).catch(() => undefined);
     }
     if (reply) this.deps.send({ type: 'session.closed', session: id });
+  }
+
+  #end(callId: string, call: Call): void {
+    clearTimeout(call.timer);
+    call.abort.abort();
+    this.#calls.delete(callId);
+  }
+
+  /** The client's conversation, opened on first use. */
+  #conversation(id: string, entry: Entry): Promise<{ conversationId: string; session: Session }> {
+    if (!entry.conversation) {
+      entry.conversation = this.deps.host.open(entry.client.client, {
+        stopped: () => {
+          for (const call of this.#calls.values()) {
+            if (call.session !== id) continue;
+            call.stopped = true;
+            call.abort.abort();
+          }
+        },
+        waiting: open => {
+          for (const [callId, call] of this.#calls) {
+            if (call.session !== id) continue;
+            clearTimeout(call.timer);
+            call.timer = setTimeout(() => call.abort.abort(), open ? BRIDGE_MAX_DEADLINE_MS : call.deadlineMs);
+            if (open) this.deps.send({ type: 'progress', id: callId, state: 'awaiting_user', card: 'approve' });
+          }
+        },
+        ended: () => {
+          entry.conversation = null;
+        },
+      });
+      entry.conversation.catch(() => {
+        entry.conversation = null;
+      });
+    }
+    return entry.conversation;
   }
 
   async #call(message: Extract<ProgramMessage, { type: 'call' }>): Promise<void> {
@@ -139,23 +190,39 @@ export class BridgeSessions {
       this.deps.send({ type: 'result', id: message.id, ok: false, error: { code, message: text } });
     const entry = this.#entries.get(message.session);
     if (!entry) return fail('SESSION_UNKNOWN', `No session ${message.session}; open one first.`);
-    if (!BRIDGE_TOOLS.includes(message.tool)) {
+    const spec = toolSpec(message.tool);
+    if (!spec || !BRIDGE_TOOLS.includes(message.tool)) {
       return fail('TOOL_NOT_AVAILABLE', `The tool ${message.tool} is not available to outside agents.`);
     }
     if (this.#calls.has(message.id)) return fail('INVALID_ARGUMENT', `Call ${message.id} is already running.`);
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), message.deadlineMs);
-    this.#calls.set(message.id, { abort, session: message.session });
+    const call: Call = {
+      session: message.session,
+      deadlineMs: message.deadlineMs,
+      abort,
+      timer: setTimeout(() => abort.abort(), message.deadlineMs),
+      stopped: false,
+    };
+    this.#calls.set(message.id, call);
     try {
-      const result = await entry.session.call(message.tool, message.args, { signal: abort.signal });
+      const { conversationId, session } = await this.#conversation(message.session, entry);
+      if (!isReadOnly(spec, message.args)) {
+        this.deps.host.note(conversationId, stepNote(entry.client.client, message.tool, message.args));
+      }
+      const result = await session.call(message.tool, message.args, { signal: abort.signal });
+      if (call.stopped) {
+        return fail('USER_STOPPED', 'The user pressed Stop in the browser. Do not continue this browser task.');
+      }
       if (abort.signal.aborted && !result.ok) {
         return fail('CANCELLED', 'The call was cancelled or ran past its deadline.');
       }
       this.deps.send(resultMessage(message.id, message.tool, result));
     } catch (error) {
+      if (call.stopped)
+        return fail('USER_STOPPED', 'The user pressed Stop in the browser. Do not continue this browser task.');
       fail(abort.signal.aborted ? 'CANCELLED' : 'INTERNAL', error instanceof Error ? error.message : String(error));
     } finally {
-      clearTimeout(timer);
+      clearTimeout(call.timer);
       this.#calls.delete(message.id);
     }
   }

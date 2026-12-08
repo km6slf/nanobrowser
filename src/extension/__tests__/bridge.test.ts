@@ -1,9 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import { BridgeConnection, PING_MS, type BridgeSocket } from '../bridge/connection';
 import { parseProgramMessage, type ExtensionMessage } from '../bridge/protocol';
-import { BRIDGE_TOOLS, BridgeSessions, bridgeTools, resultMessage } from '../bridge/sessions';
+import {
+  BRIDGE_TOOLS,
+  BridgeSessions,
+  bridgeTools,
+  resultMessage,
+  stepNote,
+  type BridgeHost,
+} from '../bridge/sessions';
+import type { OutsideHooks } from '../run-manager';
 import { bridgeSettingsFrom, newBridgeToken, type BridgeSettings } from '@src/store/bridge';
-import type { Controller, Result } from '@src/browser-control';
+import type { Result, Session } from '@src/browser-control';
 
 describe('bridge protocol', () => {
   it('accepts the program’s messages and fills defaults', () => {
@@ -41,11 +49,13 @@ describe('bridge settings', () => {
 });
 
 describe('bridge tools', () => {
-  it('offers only reading and moving, with JSON schemas from the layer’s catalogue', () => {
+  it('offers the catalogue without ask_user and upload, with JSON schemas from the layer’s catalogue', () => {
     const tools = bridgeTools();
     expect(tools.map(t => t.name).sort()).toEqual([...BRIDGE_TOOLS].sort());
     for (const tool of tools) expect(tool.inputSchema).toMatchObject({ type: 'object' });
-    expect(tools.map(t => t.name)).not.toContain('click');
+    expect(tools.map(t => t.name)).toContain('click');
+    expect(tools.map(t => t.name)).not.toContain('ask_user');
+    expect(tools.map(t => t.name)).not.toContain('upload');
   });
 
   it('sends the layer’s rendered text, a screenshot’s image, and errors with their code', () => {
@@ -74,46 +84,38 @@ describe('bridge tools', () => {
   });
 });
 
-function fakeController() {
+function fakeHost() {
   const calls: Array<{ tool: string; args: unknown; signal?: AbortSignal }> = [];
-  let release: (() => void) | null = null;
-  const closed: unknown[] = [];
-  const configs: unknown[] = [];
-  const controller = {
-    createSession(config: unknown) {
-      configs.push(config);
-      const session = {
-        controller,
-        hasTab: (tabId: number) => tabId === 5,
-        setUrlPolicy: vi.fn(async () => {}),
-        async call(tool: string, args: unknown, options: { signal?: AbortSignal } = {}) {
-          calls.push({ tool, args, signal: options.signal });
-          if (tool === 'wait') {
-            await new Promise<void>(resolve => {
-              release = resolve;
-              options.signal?.addEventListener('abort', () => resolve());
-            });
-            return { ok: false, text: 'aborted', error: { code: 'ABORTED', message: 'aborted' } };
-          }
-          return { ok: true, text: `«${tool}»` };
-        },
-      };
-      return session;
+  const opened: Array<{ client: string; hooks: OutsideHooks }> = [];
+  const closed: string[] = [];
+  const notes: string[] = [];
+  const session = {
+    async call(tool: string, args: unknown, options: { signal?: AbortSignal } = {}) {
+      calls.push({ tool, args, signal: options.signal });
+      if (tool === 'wait' || tool === 'click') {
+        await new Promise<void>(resolve => options.signal?.addEventListener('abort', () => resolve()));
+        return { ok: false, text: 'aborted', error: { code: 'CANCELLED', message: 'aborted' } };
+      }
+      return { ok: true, text: `«${tool}»` };
     },
-    async closeSession(session: unknown) {
-      closed.push(session);
+  } as unknown as Session;
+  const host: BridgeHost = {
+    open: async (client, hooks) => {
+      opened.push({ client, hooks });
+      return { conversationId: `c${opened.length}`, session };
     },
+    close: async id => void closed.push(id),
+    note: (_id, text) => void notes.push(text),
   };
-  return { controller: controller as unknown as Controller, calls, closed, configs, release: () => release?.() };
+  return { host, calls, opened, closed, notes };
 }
 
 function sessions() {
-  const fake = fakeController();
+  const fake = fakeHost();
   const sent: ExtensionMessage[] = [];
   const clientLists: unknown[] = [];
   const s = new BridgeSessions({
-    controller: async () => fake.controller,
-    blockedSites: () => ['bank.example.com'],
+    host: fake.host,
     send: m => sent.push(m),
     onClients: list => clientLists.push(list),
     now: () => 1,
@@ -121,66 +123,110 @@ function sessions() {
   return { s, sent, fake, clientLists };
 }
 
+const tick = () => new Promise(r => setTimeout(r, 0));
+
 describe('BridgeSessions', () => {
-  it('opens a session like an agent session, without human or files, with the blocked sites', async () => {
+  it('opens the client’s conversation at its first call, not when the client connects', async () => {
     const { s, sent, fake, clientLists } = sessions();
     await s.handle({ type: 'session.open', session: 'a', client: 'opencode' });
     expect(sent).toEqual([{ type: 'session.opened', session: 'a' }]);
-    expect(fake.configs[0]).toMatchObject({
-      handover: true,
-      capabilities: [],
-      urlPolicy: { allow: [], deny: [], blocked: ['bank.example.com'] },
-    });
     expect(clientLists.at(-1)).toEqual([{ session: 'a', client: 'opencode', since: 1 }]);
-    expect(s.owns(5)).toBe(true);
-    expect(s.owns(6)).toBe(false);
+    expect(fake.opened).toHaveLength(0);
+    await s.handle({ type: 'call', id: '1', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
+    await s.handle({ type: 'call', id: '2', session: 'a', tool: 'snapshot', args: {}, deadlineMs: 1000 });
+    expect(fake.opened.map(o => o.client)).toEqual(['opencode']);
   });
 
-  it('serves the allowed tools and refuses the others and unknown sessions', async () => {
+  it('serves the catalogue but ask_user and upload, and refuses unknown sessions', async () => {
     const { s, sent, fake } = sessions();
     await s.handle({ type: 'session.open', session: 'a', client: 'c' });
     await s.handle({ type: 'call', id: '1', session: 'a', tool: 'read', args: { x: 1 }, deadlineMs: 1000 });
-    await s.handle({ type: 'call', id: '2', session: 'a', tool: 'click', args: {}, deadlineMs: 1000 });
-    await s.handle({ type: 'call', id: '3', session: 'b', tool: 'read', args: {}, deadlineMs: 1000 });
+    await s.handle({ type: 'call', id: '2', session: 'a', tool: 'ask_user', args: {}, deadlineMs: 1000 });
+    await s.handle({ type: 'call', id: '3', session: 'a', tool: 'upload', args: {}, deadlineMs: 1000 });
+    await s.handle({ type: 'call', id: '4', session: 'b', tool: 'read', args: {}, deadlineMs: 1000 });
     expect(fake.calls.map(c => c.tool)).toEqual(['read']);
     expect(sent.slice(1)).toEqual([
       { type: 'result', id: '1', ok: true, content: [{ type: 'text', text: '«read»' }], receipt: undefined },
       expect.objectContaining({ id: '2', ok: false, error: expect.objectContaining({ code: 'TOOL_NOT_AVAILABLE' }) }),
-      expect.objectContaining({ id: '3', ok: false, error: expect.objectContaining({ code: 'SESSION_UNKNOWN' }) }),
+      expect.objectContaining({ id: '3', ok: false, error: expect.objectContaining({ code: 'TOOL_NOT_AVAILABLE' }) }),
+      expect.objectContaining({ id: '4', ok: false, error: expect.objectContaining({ code: 'SESSION_UNKNOWN' }) }),
     ]);
   });
 
-  it('aborts a call on cancel and on session close, and closes the layer session', async () => {
-    const { s, sent, fake } = sessions();
-    await s.handle({ type: 'session.open', session: 'a', client: 'c' });
-    const running = s.handle({ type: 'call', id: '1', session: 'a', tool: 'wait', args: {}, deadlineMs: 60_000 });
-    await Promise.resolve();
-    await s.handle({ type: 'cancel', id: '1' });
-    await running;
-    expect(fake.calls[0].signal?.aborted).toBe(true);
-    expect(sent.at(-1)).toMatchObject({ id: '1', ok: false, error: { code: 'CANCELLED' } });
-
-    const second = s.handle({ type: 'call', id: '2', session: 'a', tool: 'wait', args: {}, deadlineMs: 60_000 });
-    await Promise.resolve();
-    await s.handle({ type: 'session.close', session: 'a' });
-    await second;
-    expect(fake.calls[1].signal?.aborted).toBe(true);
-    expect(fake.closed).toHaveLength(1);
-    expect(s.owns(5)).toBe(false);
+  it('notes actions in the conversation with their purpose, and not reads', async () => {
+    const { s, fake } = sessions();
+    await s.handle({ type: 'session.open', session: 'a', client: 'OpenCode' });
+    await s.handle({ type: 'call', id: '1', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
+    await s.handle({
+      type: 'call',
+      id: '2',
+      session: 'a',
+      tool: 'scroll',
+      args: { intent: 'See more' },
+      deadlineMs: 1000,
+    });
+    await s.handle({ type: 'call', id: '3', session: 'a', tool: 'tabs', args: { action: 'list' }, deadlineMs: 1000 });
+    expect(fake.notes).toEqual(['OpenCode · scroll: See more']);
   });
 
-  it('ends a call at its deadline', async () => {
+  it('extends the deadline while a card waits and tells the program', async () => {
     vi.useFakeTimers();
     try {
-      const { s, sent } = sessions();
+      const { s, sent, fake } = sessions();
       await s.handle({ type: 'session.open', session: 'a', client: 'c' });
-      const running = s.handle({ type: 'call', id: '1', session: 'a', tool: 'wait', args: {}, deadlineMs: 500 });
+      const running = s.handle({ type: 'call', id: '1', session: 'a', tool: 'click', args: {}, deadlineMs: 500 });
+      await vi.advanceTimersByTimeAsync(0);
+      fake.opened[0].hooks.waiting(true);
+      expect(sent.at(-1)).toEqual({ type: 'progress', id: '1', state: 'awaiting_user', card: 'approve' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fake.calls[0].signal?.aborted).toBe(false);
+      fake.opened[0].hooks.waiting(false);
       await vi.advanceTimersByTimeAsync(600);
       await running;
       expect(sent.at(-1)).toMatchObject({ id: '1', ok: false, error: { code: 'CANCELLED' } });
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('ends pending calls on Stop with a message the agent cannot mistake', async () => {
+    const { s, sent, fake } = sessions();
+    await s.handle({ type: 'session.open', session: 'a', client: 'c' });
+    const running = s.handle({ type: 'call', id: '1', session: 'a', tool: 'click', args: {}, deadlineMs: 60_000 });
+    await tick();
+    fake.opened[0].hooks.stopped();
+    await running;
+    expect(sent.at(-1)).toMatchObject({ id: '1', ok: false, error: { code: 'USER_STOPPED' } });
+  });
+
+  it('aborts on cancel; closes the conversation’s session when the client leaves', async () => {
+    const { s, sent, fake } = sessions();
+    await s.handle({ type: 'session.open', session: 'a', client: 'c' });
+    const running = s.handle({ type: 'call', id: '1', session: 'a', tool: 'wait', args: {}, deadlineMs: 60_000 });
+    await tick();
+    await s.handle({ type: 'cancel', id: '1' });
+    await running;
+    expect(fake.calls[0].signal?.aborted).toBe(true);
+    expect(sent.at(-1)).toMatchObject({ id: '1', ok: false, error: { code: 'CANCELLED' } });
+    await s.handle({ type: 'session.close', session: 'a' });
+    expect(fake.closed).toEqual(['c1']);
+    expect(sent.at(-1)).toEqual({ type: 'session.closed', session: 'a' });
+  });
+
+  it('opens a new conversation after the user deleted the old one', async () => {
+    const { s, fake } = sessions();
+    await s.handle({ type: 'session.open', session: 'a', client: 'c' });
+    await s.handle({ type: 'call', id: '1', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
+    fake.opened[0].hooks.ended();
+    await s.handle({ type: 'call', id: '2', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
+    expect(fake.opened).toHaveLength(2);
+  });
+
+  it('writes a short step note', () => {
+    expect(stepNote('OpenCode', 'tabs', { action: 'open', intent: '  Open\nthe shop ' })).toBe(
+      'OpenCode · tabs open: Open the shop',
+    );
+    expect(stepNote('OpenCode', 'click', {})).toBe('OpenCode · click');
   });
 });
 
