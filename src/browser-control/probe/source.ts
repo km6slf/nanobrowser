@@ -240,6 +240,9 @@ export function probeMain(): void {
 
   /** Parent in the composed tree: a shadow root's host, otherwise the parent node. */
   const composedParent = (n: Node): Node | null => {
+    // A shadow root has no parent node, only its host. Chrome's hit test can return the root itself: the user-agent
+    // shadow root of an <input type=submit>, as on Amazon's "Add to cart".
+    if (n instanceof ShadowRoot) return n.host;
     const p = n.parentNode;
     return p instanceof ShadowRoot ? p.host : p;
   };
