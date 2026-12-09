@@ -113,10 +113,21 @@ export interface BridgeHost {
   /** Messages of the agent's own conversation in its terminal, shown in the conversation here. */
   transcript(conversationId: string, entries: TranscriptEntry[]): Promise<void>;
   /**
-   * The tab the user is looking at, if it already shows this page and no other conversation holds it: it joins the
+   * The tab the user is looking at, if it is on the same site and no other conversation holds it: it joins the
    * conversation, and the agent works there instead of in a new tab. Null when there is no such tab.
    */
-  reuseTab?(conversationId: string, url: string): Promise<number | null>;
+  reuseTab?(conversationId: string, url: string): Promise<{ tabId: number; url: string } | null>;
+}
+
+/** Whether two addresses are on the same site: same scheme, host and port, over http or https. */
+export function sameSite(a: string, b: string): boolean {
+  try {
+    const x = new URL(a);
+    const y = new URL(b);
+    return /^https?:$/.test(x.protocol) && x.origin === y.origin;
+  } catch {
+    return false;
+  }
 }
 
 /** Whether two addresses are the same page: same origin, path and query; the fragment and a final slash aside. */
@@ -222,17 +233,22 @@ export class BridgeSessions {
       .catch((error: unknown) => console.warn('[bridge] transcript not shown:', error));
   }
 
-  /** The user's tab instead of a new one, when it already shows the page: it joins and becomes the session's tab. */
+  /**
+   * The user's tab instead of a new one, when it is on the same site: it joins and becomes the session's tab, and
+   * goes to the page unless it already shows it.
+   */
   async #reuse(conversationId: string, session: Session, url: string, signal: AbortSignal): Promise<Result | null> {
-    const tabId = await this.deps.host.reuseTab?.(conversationId, url).catch(() => null);
-    if (tabId === null || tabId === undefined || signal.aborted) return null;
+    const found = await this.deps.host.reuseTab?.(conversationId, url).catch(() => null);
+    if (!found || signal.aborted) return null;
+    const { tabId } = found;
     const selected = await session.call('tabs', { action: 'select', tabId }, { signal });
     if (!selected.ok) return null;
-    return {
-      ...selected,
-      text: `The user already has this page open in tab ${tabId}, so it joined this task instead of a new tab. Work in tab ${tabId}.
-${selected.text}`,
-    };
+    const note =
+      `The user's current tab ${tabId} is on this site, so it joined this task instead of a new tab. ` +
+      `Work in tab ${tabId}.\n`;
+    if (samePage(found.url, url)) return { ...selected, text: note + selected.text };
+    const went = await session.call('navigate', { tabId, url }, { signal });
+    return { ...went, text: note + went.text };
   }
 
   /** Sends what the user typed in the session's conversation to the agent's terminal. */

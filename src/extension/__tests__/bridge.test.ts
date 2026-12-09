@@ -5,6 +5,7 @@ import {
   BRIDGE_TOOLS,
   BridgeSessions,
   samePage,
+  sameSite,
   bridgeTools,
   resultMessage,
   stepNote,
@@ -330,10 +331,10 @@ describe('BridgeSessions', () => {
     expect((await cut).ok).toBe(false);
   });
 
-  it('works in the user’s tab when it already shows the page, else opens a new one', async () => {
+  it('works in the user’s tab when it is on the same site, else opens a new one', async () => {
     const { s, sent, fake } = sessions();
     const reused: string[] = [];
-    let offer: number | null = 7;
+    let offer: { tabId: number; url: string } | null = { tabId: 7, url: 'http://127.0.0.1:5179/shop/#top' };
     fake.host.reuseTab = async (_conversationId, url) => {
       reused.push(url);
       return offer;
@@ -343,23 +344,28 @@ describe('BridgeSessions', () => {
     await s.handle({ type: 'call', id: '1', session: 'a', tool: 'tabs', args: open, deadlineMs: 1000 });
     expect(fake.calls.map(c => [c.tool, c.args])).toEqual([['tabs', { action: 'select', tabId: 7 }]]);
     const first = sent.find(m => m.type === 'result') as Extract<ExtensionMessage, { type: 'result'; ok: true }>;
-    expect(first.content[0]).toMatchObject({ text: expect.stringMatching(/already has this page open in tab 7/) });
-    // navigate with no tab yet goes the same way.
-    await s.handle({
-      type: 'call',
-      id: '2',
-      session: 'a',
-      tool: 'navigate',
-      args: { url: 'http://x/' },
-      deadlineMs: 1000,
-    });
-    expect(fake.calls.slice(1).map(c => c.tool)).toEqual(['navigate', 'tabs']);
-    expect(fake.calls[2]!.args).toEqual({ action: 'select', tabId: 7 });
+    expect(first.content[0]).toMatchObject({ text: expect.stringMatching(/current tab 7 is on this site/) });
+    // Another page of the site: the tab joins and goes there. navigate with no tab yet goes the same way.
+    const product = 'http://127.0.0.1:5179/shop/product/mug';
+    await s.handle({ type: 'call', id: '2', session: 'a', tool: 'navigate', args: { url: product }, deadlineMs: 1000 });
+    expect(fake.calls.slice(1).map(c => [c.tool, c.args])).toEqual([
+      ['navigate', { url: product }],
+      ['tabs', { action: 'select', tabId: 7 }],
+      ['navigate', { tabId: 7, url: product }],
+    ]);
     // No such tab: a new one opens.
     offer = null;
     await s.handle({ type: 'call', id: '3', session: 'a', tool: 'tabs', args: open, deadlineMs: 1000 });
     expect(fake.calls.at(-1)).toMatchObject({ tool: 'tabs', args: open });
-    expect(reused).toEqual([open.url, 'http://x/', open.url]);
+    expect(reused).toEqual([open.url, product, open.url]);
+  });
+
+  it('takes the same site as the same scheme, host and port', () => {
+    expect(sameSite('https://shop.example/cart', 'https://shop.example/product/1?x=2')).toBe(true);
+    expect(sameSite('https://shop.example/', 'http://shop.example/')).toBe(false);
+    expect(sameSite('https://shop.example/', 'https://www.shop.example/')).toBe(false);
+    expect(sameSite('http://127.0.0.1:5179/', 'http://127.0.0.1:8080/')).toBe(false);
+    expect(sameSite('chrome://settings', 'chrome://settings')).toBe(false);
   });
 
   it('takes the same page as the same address without its fragment or final slash', () => {
