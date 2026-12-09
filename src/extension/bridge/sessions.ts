@@ -60,6 +60,33 @@ export function resultMessage(id: string, tool: string, result: Result): Extensi
 }
 
 /** The note a step leaves in the client's conversation: who, what, and the purpose the client gave. */
+const EDITING_KEYS = new Set(['a', 'c', 'v', 'x', 'z', 'y', 'backspace', 'delete', 'home', 'end']);
+
+/**
+ * Why an outside agent may not press this chord, or null. The layer judges only Enter and Space as keys that act, so a
+ * chord that triggers an access key (Alt+Shift+K is Amazon's "Add to cart") or a page's own shortcut would act without
+ * the approval the same click needs. Outside agents get plain keys, Shift chords and Control editing chords; for
+ * anything else they click the element, which goes through the permission policy.
+ */
+export function shortcutRefusal(keys: unknown): string | null {
+  if (typeof keys !== 'string') return null;
+  const parts = keys
+    .split('+')
+    .map(p => p.trim().toLowerCase())
+    .filter(Boolean);
+  const key = parts.pop() ?? '';
+  const mods = new Set(parts.map(m => (m === 'ctrl' ? 'control' : m)));
+  const acts =
+    [...mods].some(m => m !== 'shift' && m !== 'control') ||
+    (mods.has('control') && !EDITING_KEYS.has(key) && !key.startsWith('arrow'));
+  if (!acts) return null;
+  return (
+    `The shortcut ${keys} is not available to outside agents: shortcuts can act on the page without the ` +
+    'approval the same action needs. Click the element instead, and if the user declines or does not approve, stop ' +
+    'and tell the user.'
+  );
+}
+
 /** Whether a navigate to a URL failed only because the session has no tab yet, so a new tab can take the page. */
 export function opensFirstTab(tool: string, args: Record<string, unknown>, result: Result): boolean {
   return (
@@ -206,6 +233,8 @@ export class BridgeSessions {
       return fail('TOOL_NOT_AVAILABLE', `The tool ${message.tool} is not available to outside agents.`);
     }
     if (this.#calls.has(message.id)) return fail('INVALID_ARGUMENT', `Call ${message.id} is already running.`);
+    const shortcut = message.tool === 'press' ? shortcutRefusal(message.args.keys) : null;
+    if (shortcut) return fail('SHORTCUT_REFUSED', shortcut);
     const abort = new AbortController();
     const call: Call = {
       session: message.session,

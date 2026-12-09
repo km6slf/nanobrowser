@@ -7,6 +7,7 @@ import {
   bridgeTools,
   resultMessage,
   stepNote,
+  shortcutRefusal,
   type BridgeHost,
 } from '../bridge/sessions';
 import type { OutsideHooks } from '../run-manager';
@@ -251,6 +252,27 @@ describe('BridgeSessions', () => {
     });
     expect(fake.calls).toHaveLength(3);
     expect(sent.at(-1)).toMatchObject({ type: 'result', id: '2', ok: false });
+  });
+
+  it('refuses shortcut chords that could act without approval', async () => {
+    for (const keys of ['Shift+Alt+K', 'Alt+K', 'Meta+Enter', 'Control+S', 'ctrl+Enter', 'Control+Shift+P']) {
+      expect(shortcutRefusal(keys), keys).toMatch(/not available to outside agents/);
+    }
+    for (const keys of ['Enter', 'Escape', 'Tab', 'Shift+Tab', 'Control+A', 'Control+Z', 'ctrl+ArrowLeft', 'k']) {
+      expect(shortcutRefusal(keys), keys).toBeNull();
+    }
+    const { s, sent, fake } = sessions();
+    await s.handle({ type: 'session.open', session: 'a', client: 'c' });
+    await s.handle({
+      type: 'call',
+      id: '1',
+      session: 'a',
+      tool: 'press',
+      args: { keys: 'Shift+Alt+K' },
+      deadlineMs: 1000,
+    });
+    expect(fake.calls).toHaveLength(0);
+    expect(sent.at(-1)).toMatchObject({ type: 'result', id: '1', ok: false, error: { code: 'SHORTCUT_REFUSED' } });
   });
 
   it('writes a short step note', () => {
