@@ -360,6 +360,17 @@ describe('BridgeSessions', () => {
     expect(reused).toEqual([open.url, product, open.url]);
   });
 
+  it('brings the tab the agent works in forward first, but not for tabs calls', async () => {
+    const { s, fake } = sessions();
+    const followed: number[] = [];
+    fake.host.follow = async (_conversationId, tabId) => void followed.push(tabId);
+    await s.handle({ type: 'session.open', session: 'a', client: 'opencode' });
+    await s.handle({ type: 'call', id: '1', session: 'a', tool: 'read', args: { tabId: 5 }, deadlineMs: 1000 });
+    const list = { action: 'list', tabId: 6 };
+    await s.handle({ type: 'call', id: '2', session: 'a', tool: 'tabs', args: list, deadlineMs: 1000 });
+    expect(followed).toEqual([5]);
+  });
+
   it('takes the same site as the same scheme, host and port', () => {
     expect(sameSite('https://shop.example/cart', 'https://shop.example/product/1?x=2')).toBe(true);
     expect(sameSite('https://shop.example/', 'http://shop.example/')).toBe(false);

@@ -355,6 +355,8 @@ export class RunManager {
       capabilities: [],
       decideWrite: question => this.permissions.decide(this.#modes.get(conversationId) ?? 'ask', question),
       urlPolicy: { allow: [], deny: [], blocked: this.permissions.blockedSites() },
+      // The watching rule: a tab the agent opens comes forward only while the user is on the task's tabs.
+      reveal: () => this.scope.watching(conversationId),
       onTabJoined: (tabId, how) => {
         if (how === 'shared') return;
         void this.#outsideTab(conversationId, tabId).catch(() => undefined);
@@ -444,6 +446,20 @@ export class RunManager {
     }
     await this.scope.status(conversationId, 'running', outside.client);
     return found;
+  }
+
+  /**
+   * The outside agent is about to work in one of its tabs: while the user is on the task's tabs, that tab comes
+   * forward, so the view follows the agent (back to the checkout after a lookup in another tab). A user who went
+   * elsewhere keeps their view.
+   */
+  async followOutside(conversationId: string, tabId: number): Promise<void> {
+    const session = this.#sessions.get(conversationId);
+    if (!this.#outside.has(conversationId) || !session?.hasTab(tabId)) return;
+    if (!(await this.scope.watching(conversationId))) return;
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab || tab.active) return;
+    await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
   }
 
   /** A message the user typed in an outside agent's conversation goes to the agent's terminal. */

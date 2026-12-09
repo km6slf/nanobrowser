@@ -117,6 +117,8 @@ export interface BridgeHost {
    * conversation, and the agent works there instead of in a new tab. Null when there is no such tab.
    */
   reuseTab?(conversationId: string, url: string): Promise<{ tabId: number; url: string } | null>;
+  /** The agent is about to work in this tab: while the user watches the task, it becomes the visible tab. */
+  follow?(conversationId: string, tabId: number): Promise<void>;
 }
 
 /** Whether two addresses are on the same site: same scheme, host and port, over http or https. */
@@ -364,6 +366,11 @@ export class BridgeSessions {
       const { conversationId, session } = await this.#conversation(message.session, entry);
       if (!isReadOnly(spec, message.args)) {
         this.deps.host.note(conversationId, stepNote(entry.client.client, message.tool, message.args));
+      }
+      // The view follows the agent: the tab it works in comes forward while the user watches the task.
+      const target = typeof message.args.tabId === 'number' ? message.args.tabId : session.activeTabId;
+      if (message.tool !== 'tabs' && target !== null) {
+        await this.deps.host.follow?.(conversationId, target).catch(() => undefined);
       }
       const opening = message.tool === 'tabs' && message.args.action === 'open' && typeof message.args.url === 'string';
       let result =
