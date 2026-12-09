@@ -84,6 +84,31 @@ export function retryAfterMs(error: unknown, now = Date.now()): number | undefin
   return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
 }
 
+/**
+ * What to tell the user when a model server on this computer answers 403: it refused the browser extension's origin.
+ * Ollama does so unless OLLAMA_ORIGINS lists it; other servers have a CORS or allowed-origins setting.
+ */
+export function localRefusal(server: { kind: string; baseUrl: string; origin?: string }): string {
+  let host = server.baseUrl;
+  try {
+    host = new URL(server.baseUrl).host;
+  } catch {
+    // An address that does not parse is shown as it is.
+  }
+  const origin = server.origin ?? 'chrome-extension://<extension id>';
+  const ollama = server.kind === 'ollama' || /:11434$/.test(host);
+  if (ollama) {
+    return (
+      `Ollama at ${host} refused nanobrowser (403 Forbidden): it only answers browser extensions that OLLAMA_ORIGINS ` +
+      `allows. Set OLLAMA_ORIGINS to ${origin} (or chrome-extension://* for any extension), then quit and reopen Ollama.`
+    );
+  }
+  return (
+    `The model server at ${host} refused nanobrowser (403 Forbidden). If it checks where requests come from, allow ` +
+    `${origin} in its CORS or allowed-origins setting${server.kind === 'lmstudio' ? ' (LM Studio: Developer → Server settings → Enable CORS)' : ''}.`
+  );
+}
+
 /** A refused request from a local server's CORS or origin check: no status, or 403 with no body. */
 export function isOriginRefused(error: unknown): boolean {
   const unwrapped = unwrapError(error);

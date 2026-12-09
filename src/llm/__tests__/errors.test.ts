@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { APICallError, RetryError } from 'ai';
-import { errorText, isRetryable, retryAfterMs, unwrapError } from '../errors';
+import { errorText, isRetryable, localRefusal, retryAfterMs, unwrapError } from '../errors';
 import { isContextOverflow, isSilentOverflow, statedContextLimit } from '../overflow';
 
 const err = (status: number, body = '') =>
@@ -98,5 +98,21 @@ describe('statedContextLimit', () => {
     expect(statedContextLimit('Rate limit reached: limit 30000 tokens per minute')).toBeUndefined();
     expect(statedContextLimit('maximum context length is 512 tokens')).toBeUndefined();
     expect(statedContextLimit('maximum context length is 3000000 tokens')).toBeUndefined();
+  });
+});
+
+describe('localRefusal', () => {
+  it('tells how to let nanobrowser in to Ollama, with the extension’s own origin', () => {
+    const text = localRefusal({ kind: 'ollama', baseUrl: 'http://localhost:11434', origin: 'chrome-extension://abc' });
+    expect(text).toMatch(/Ollama at localhost:11434 refused nanobrowser/);
+    expect(text).toMatch(/OLLAMA_ORIGINS to chrome-extension:\/\/abc/);
+    // An OpenAI-compatible provider pointed at Ollama's port is Ollama too.
+    expect(localRefusal({ kind: 'openai-compatible', baseUrl: 'http://127.0.0.1:11434/v1' })).toMatch(/OLLAMA_ORIGINS/);
+  });
+
+  it('points other servers to their origin setting', () => {
+    const text = localRefusal({ kind: 'lmstudio', baseUrl: 'http://127.0.0.1:1234', origin: 'chrome-extension://abc' });
+    expect(text).toMatch(/127\.0\.0\.1:1234 refused nanobrowser/);
+    expect(text).toMatch(/Enable CORS/);
   });
 });

@@ -27,6 +27,15 @@ export interface ResolvedModel {
    * a refusal for size stated. Set by the worker; absent in tests.
    */
   learn?: (facts: Omit<LearntFacts, 'at'>) => void;
+  /** A server on this computer (Ollama, LM Studio, or an OpenAI-compatible one at a loopback address), for its errors. */
+  local?: LocalServer;
+}
+
+/** A model server on this computer, and the extension's own origin, which such a server may refuse. */
+export interface LocalServer {
+  kind: string;
+  baseUrl: string;
+  origin?: string;
 }
 
 /** What a call sends about reasoning: the run's effort, or another (the summary's None), as the model takes it. */

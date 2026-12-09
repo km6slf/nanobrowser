@@ -91,5 +91,31 @@ export async function resolveModel(pair: LivePair | null): Promise<ResolvedModel
   });
   const learn = (facts: Parameters<NonNullable<ResolvedModel['learn']>>[0]) =>
     void learnFacts(found.provider.id, found.provider.baseUrl, found.model.name, facts);
-  return { ref, chat, profile, reasoning: pair.reasoning, learn };
+  const local = LOCAL_KINDS.has(found.provider.kind) || loopback(found.provider.baseUrl);
+  return {
+    ref,
+    chat,
+    profile,
+    reasoning: pair.reasoning,
+    learn,
+    ...(local
+      ? {
+          local: {
+            kind: found.provider.kind,
+            baseUrl: found.provider.baseUrl ?? '',
+            ...(globalThis.chrome?.runtime?.id ? { origin: `chrome-extension://${chrome.runtime.id}` } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+/** Whether an address is on this computer. */
+function loopback(baseUrl: string | undefined): boolean {
+  try {
+    const host = new URL(baseUrl ?? '').hostname;
+    return host === 'localhost' || host === '[::1]' || /^127\./.test(host);
+  } catch {
+    return false;
+  }
 }

@@ -2,7 +2,7 @@
 // hooks. The worker owns the run; Chrome is reached through the ports.
 import { cutText, siteOf } from '@src/browser-control';
 import type { Result, UserStepDetails } from '@src/browser-control';
-import { requestOutputLimit, streamTurn } from '@src/llm';
+import { localRefusal, requestOutputLimit, streamTurn } from '@src/llm';
 import type { ModelMessage, ToolCallRequest, TurnResult } from '@src/llm';
 import { activeBranch, appendEntry, getEntries, newId, putEntry } from '@src/store/conversations';
 import type { Entry, EntryOf, GuardState, MessagePart, PermissionMode, RunStatus, Usage } from '@src/store/types';
@@ -20,6 +20,7 @@ import { contextThreshold, elisionChunk, hardLimit, planElision } from './elisio
 import { runCompaction, runShorten } from './compaction';
 import { attachmentBytes, attachmentParts, readAttachment } from './attachments';
 import { learnFrom, turnEffort } from './run';
+import { withoutTextDone } from './text-calls';
 import type { ResolvedModel } from './run';
 import { allTools, DONE_TOOL, kindOf, PAGE_ACTIONS } from './tools';
 import type { AgentTool, ToolKind } from './tools';
@@ -835,7 +836,10 @@ export class AgentLoop {
         }
         if (reply.error) {
           const { message, ...providerError } = reply.error;
-          return this.#end({ status: 'failed', outcome: 'failed', reason: message, cause: 'provider', providerError });
+          // A server on this computer that refused the extension's origin: the reason says how to allow it.
+          const local = this.options.model.local;
+          const reason = local && providerError.status === 403 ? localRefusal(local) : message;
+          return this.#end({ status: 'failed', outcome: 'failed', reason, cause: 'provider', providerError });
         }
         // A reply that spent its whole allowance reasoning ends the turn as an error, not a silent success.
         if (reply.finish === 'length' && !reply.text && !reply.toolCalls.length) {
@@ -905,6 +909,8 @@ export class AgentLoop {
       this.#reported = { input: reply.usage.input, chars: request.chars };
     }
     const parts: MessagePart[] = [];
+    // A finish call some models write out as text, with no real call, is not shown or kept.
+    if (reply.text && !reply.toolCalls.length) reply.text = withoutTextDone(reply.text);
     if (reply.text) parts.push({ type: 'text', text: reply.text });
     if (reply.finish !== 'aborted' && !reply.error) {
       for (const c of reply.toolCalls) {
