@@ -60,6 +60,18 @@ export function resultMessage(id: string, tool: string, result: Result): Extensi
 }
 
 /** The note a step leaves in the client's conversation: who, what, and the purpose the client gave. */
+/** Whether a navigate to a URL failed only because the session has no tab yet, so a new tab can take the page. */
+export function opensFirstTab(tool: string, args: Record<string, unknown>, result: Result): boolean {
+  return (
+    tool === 'navigate' &&
+    typeof args.url === 'string' &&
+    args.tabId === undefined &&
+    !result.ok &&
+    result.error?.code === 'TAB_NOT_IN_SESSION' &&
+    /has no tab/.test(result.error.message ?? '')
+  );
+}
+
 export function stepNote(client: string, tool: string, args: Record<string, unknown>): string {
   const intent = typeof args.intent === 'string' ? args.intent.replace(/\s+/g, ' ').trim().slice(0, 200) : '';
   const action = tool === 'tabs' && typeof args.action === 'string' ? `tabs ${args.action}` : tool;
@@ -208,7 +220,17 @@ export class BridgeSessions {
       if (!isReadOnly(spec, message.args)) {
         this.deps.host.note(conversationId, stepNote(entry.client.client, message.tool, message.args));
       }
-      const result = await session.call(message.tool, message.args, { signal: abort.signal });
+      let result = await session.call(message.tool, message.args, { signal: abort.signal });
+      if (opensFirstTab(message.tool, message.args, result) && !abort.signal.aborted) {
+        // Outside agents almost always start with navigate: with no tab yet, open the page in a new one instead of
+        // spending a turn on the error.
+        const { url, intent } = message.args as { url: string; intent?: unknown };
+        result = await session.call(
+          'tabs',
+          { action: 'open', url, ...(intent ? { intent } : {}) },
+          { signal: abort.signal },
+        );
+      }
       if (call.stopped) {
         return fail('USER_STOPPED', 'The user pressed Stop in the browser. Do not continue this browser task.');
       }

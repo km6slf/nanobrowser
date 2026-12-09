@@ -92,6 +92,10 @@ function fakeHost() {
   const session = {
     async call(tool: string, args: unknown, options: { signal?: AbortSignal } = {}) {
       calls.push({ tool, args, signal: options.signal });
+      if (tool === 'navigate' && !(args as { tabId?: number }).tabId) {
+        const message = 'The session has no tab. Share or open a tab first.';
+        return { ok: false, text: message, error: { code: 'TAB_NOT_IN_SESSION', message } };
+      }
       if (tool === 'wait' || tool === 'click') {
         await new Promise<void>(resolve => options.signal?.addEventListener('abort', () => resolve()));
         return { ok: false, text: 'aborted', error: { code: 'CANCELLED', message: 'aborted' } };
@@ -219,6 +223,34 @@ describe('BridgeSessions', () => {
     fake.opened[0].hooks.ended();
     await s.handle({ type: 'call', id: '2', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
     expect(fake.opened).toHaveLength(2);
+  });
+
+  it('opens a first tab when navigate finds none, and leaves other navigates alone', async () => {
+    const { s, sent, fake } = sessions();
+    await s.handle({ type: 'session.open', session: 'a', client: 'c' });
+    await s.handle({
+      type: 'call',
+      id: '1',
+      session: 'a',
+      tool: 'navigate',
+      args: { url: 'https://x.test/', intent: 'Go' },
+      deadlineMs: 1000,
+    });
+    expect(fake.calls.map(c => [c.tool, c.args])).toEqual([
+      ['navigate', { url: 'https://x.test/', intent: 'Go' }],
+      ['tabs', { action: 'open', url: 'https://x.test/', intent: 'Go' }],
+    ]);
+    expect(sent.at(-1)).toMatchObject({ type: 'result', id: '1', ok: true });
+    await s.handle({
+      type: 'call',
+      id: '2',
+      session: 'a',
+      tool: 'navigate',
+      args: { action: 'back' },
+      deadlineMs: 1000,
+    });
+    expect(fake.calls).toHaveLength(3);
+    expect(sent.at(-1)).toMatchObject({ type: 'result', id: '2', ok: false });
   });
 
   it('writes a short step note', () => {
