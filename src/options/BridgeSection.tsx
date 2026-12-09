@@ -106,6 +106,7 @@ export function BridgeSection() {
           </>
         ) : null}
         <p className="text-sm leading-relaxed text-nb-muted">{t('bridge.rules')}</p>
+        <p className="text-sm leading-relaxed text-nb-muted">{t('bridge.watch')}</p>
       </SettingsCard>
     </div>
   );

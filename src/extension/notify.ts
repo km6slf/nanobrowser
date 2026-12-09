@@ -28,6 +28,24 @@ export async function notifyNeeds(prompt: OpenPrompt, fallbackTab: number | unde
   await show(`needs-${prompt.id}`, (NEEDS[prompt.kind] ?? NEEDS.confirm)(site), tabId);
 }
 
+/**
+ * An outside agent (the MCP bridge) started working in a tab. The client's name is what its program reported when it
+ * connected, cut short; the rest is the extension's own words. A click opens the side panel on that tab.
+ */
+export async function notifyOutside(conversationId: string, client: string, tabId: number): Promise<void> {
+  const name =
+    client
+      .replace(/[^\p{L}\p{N} ._-]/gu, '')
+      .trim()
+      .slice(0, 40) || 'An outside agent';
+  const site = await siteOfTab(tabId);
+  await show(
+    `outside-${conversationId}`,
+    `${name} is using the browser on ${site}. Click to watch it in the side panel.`,
+    tabId,
+  );
+}
+
 export async function notifyFinished(conversationId: string, ok: boolean, tabId: number | undefined): Promise<void> {
   await show(
     `done-${conversationId}`,

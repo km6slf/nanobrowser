@@ -49,7 +49,7 @@ import { PageBorder, injectBorder, listenForBorder } from './border';
 import { addPromptRoute, controllerReady } from './layer';
 import { Permissions } from './permissions';
 import { PromptBroker } from './prompt-broker';
-import { notifyFinished, notifyNeeds } from './notify';
+import { notifyFinished, notifyNeeds, notifyOutside } from './notify';
 import { thumbnail } from './thumbnail';
 import { isNumberedCopy, saveText } from './downloads';
 import { checkSave } from '@src/agent/save-file';
@@ -117,7 +117,7 @@ export class RunManager {
    */
   #returned = new Map<string, QueuedMessage[]>();
   /** Conversations an outside agent works in through the MCP bridge; no loop runs in them while it is connected. */
-  #outside = new Map<string, OutsideHooks>();
+  #outside = new Map<string, OutsideHooks & { client: string; announced?: boolean }>();
 
   constructor() {
     this.scope = new TabScope({
@@ -220,6 +220,7 @@ export class RunManager {
     const outside = this.#outside.get(conversationId);
     if (outside) {
       outside.waiting(open);
+      await this.scope.status(conversationId, open ? 'awaiting_user' : 'running', outside.client);
       const prompt = this.broker.promptsOf(conversationId).at(-1);
       if (open && prompt && !(await this.#inView(conversationId))) {
         await notifyNeeds(prompt, (await this.scope.tabsOf(conversationId))[0]);
@@ -335,23 +336,40 @@ export class RunManager {
     const conversation = await createConversation({ mode: 'ask', title: titleFrom(client) });
     const conversationId = conversation.id;
     this.#modes.set(conversationId, conversation.mode);
-    this.#outside.set(conversationId, hooks);
+    this.#outside.set(conversationId, { ...hooks, client });
     const session = createAgentSession(controller, {
       capabilities: [],
       decideWrite: question => this.permissions.decide(this.#modes.get(conversationId) ?? 'ask', question),
       urlPolicy: { allow: [], deny: [], blocked: this.permissions.blockedSites() },
       onTabJoined: (tabId, how) => {
         if (how === 'shared') return;
-        void this.scope.add(conversationId, tabId, 'agent').catch(() => undefined);
+        void this.#outsideTab(conversationId, tabId).catch(() => undefined);
       },
     });
     this.#sessions.set(conversationId, session);
     return { conversationId, session };
   }
 
+  /**
+   * A tab the outside agent opened joins its conversation and carries the toolbar badge. Chrome opens the side panel
+   * only in the user's gesture, so the first tab of the task also brings a notification: its click opens the panel there.
+   */
+  async #outsideTab(conversationId: string, tabId: number): Promise<void> {
+    await this.scope.add(conversationId, tabId, 'agent');
+    const outside = this.#outside.get(conversationId);
+    if (!outside) return;
+    await this.scope.status(conversationId, 'running', outside.client);
+    if (outside.announced || (await this.#inView(conversationId))) return;
+    outside.announced = true;
+    await notifyOutside(conversationId, outside.client, tabId);
+  }
+
   /** The outside agent left: its cards are withdrawn and its session closed; the conversation stays in history. */
   async closeOutside(conversationId: string): Promise<void> {
-    if (!this.#outside.delete(conversationId)) return;
+    const outside = this.#outside.get(conversationId);
+    if (!outside) return;
+    this.#outside.delete(conversationId);
+    await this.scope.status(conversationId, 'idle', outside.client).catch(() => undefined);
     this.broker.withdrawAll(conversationId);
     this.#modes.delete(conversationId);
     await this.#closeSession(conversationId);
