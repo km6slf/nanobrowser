@@ -63,6 +63,8 @@
   "models.fix.ollama.windows": "設定 → 系統 → 關於 → 進階系統設定 → 環境變數：\nOLLAMA_ORIGINS = chrome-extension://*\n（然後結束並重新開啟 Ollama）",
   "models.fix.ollama.linux": "sudo systemctl edit ollama.service\n[Service]\nEnvironment=\"OLLAMA_ORIGINS=chrome-extension://*\"\nsudo systemctl restart ollama",
   "panel.newChat": "新對話",
+  "panel.connectOutside": "連接到終端代理：由它繼續這段對話",
+  "panel.connectWaiting": "正在等待終端代理使用瀏覽器。點擊取消。",
   "panel.settings": "設定",
   "panel.website": "Nanobrowser 官網",
   "panel.empty": "有什麼可以幫你的？",

@@ -30,6 +30,8 @@ export interface PanelState {
   history: ConversationSummary[];
   /** The conversation's tabs. */
   tabs: ScopeTab[];
+  /** Its outside agent, if any, and whether it can be connected to one (Connect to terminal agent). */
+  link: { client: string | null; connectable: boolean; waiting: boolean };
   /** Files the worker made for the composer (a screenshot of the tab), oldest first; the app takes them. */
   attached: Array<{ ref: AttachmentRef; preview?: string }>;
   /** Selections sent with "Ask Nanobrowser about this", oldest first; the app takes them. */
@@ -50,6 +52,7 @@ export const INITIAL: PanelState = {
   error: null,
   history: [],
   tabs: [],
+  link: { client: null, connectable: false, waiting: false },
   attached: [],
   selections: [],
 };
@@ -125,6 +128,8 @@ export function reduce(state: PanelState, event: PanelEvent): PanelState {
       return { ...state, history: event.items };
     case 'tabs':
       return { ...state, tabs: event.tabs };
+    case 'link':
+      return { ...state, link: { client: event.client, connectable: event.connectable, waiting: event.waiting } };
     case 'error':
       return { ...state, error: event.message };
     case 'selection':

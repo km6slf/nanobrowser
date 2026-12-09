@@ -32,7 +32,7 @@ import { installTestHook } from './test-hook';
 import type { SavedShortcut } from '@src/store/shortcuts';
 import { useShortcuts } from '@src/ui/shortcuts';
 import { AutoNotice } from '@src/ui/auto-notice';
-import { HistoryIcon, LogoMark, NewChatIcon, SettingsIcon } from '@src/ui/icons';
+import { HistoryIcon, LogoMark, NewChatIcon, SettingsIcon, SpinnerIcon, TerminalIcon } from '@src/ui/icons';
 import { websiteUrl } from '@src/ui/links';
 
 const NO_PROVIDERS: ProviderConfig[] = [];
@@ -375,6 +375,21 @@ export function App() {
         {/* The title is for screen readers only; the header shows the mark and three buttons. */}
         <h1 className="sr-only">{conversation?.title || t('panel.newChat')}</h1>
         <span className="flex-1" />
+        {/* Connect to terminal agent: a chat of this browser continues with the outside agent (MCP bridge). */}
+        {state.conversationId && !state.link.client && (state.link.connectable || state.link.waiting) ? (
+          <IconButton
+            label={state.link.waiting ? t('panel.connectWaiting') : t('panel.connectOutside')}
+            disabled={active && !state.link.waiting}
+            onClick={() =>
+              state.conversationId &&
+              client?.send({
+                type: state.link.waiting ? 'cancel-connect' : 'connect-outside',
+                conversationId: state.conversationId,
+              })
+            }>
+            {state.link.waiting ? <SpinnerIcon /> : <TerminalIcon />}
+          </IconButton>
+        ) : null}
         <IconButton label={t('panel.newChat')} onClick={() => newChat(confirmNewChat)}>
           <NewChatIcon />
         </IconButton>

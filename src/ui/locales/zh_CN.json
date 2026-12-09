@@ -63,6 +63,8 @@
   "models.fix.ollama.windows": "设置 → 系统 → 系统信息 → 高级系统设置 → 环境变量：\nOLLAMA_ORIGINS = chrome-extension://*\n（然后退出并重新打开 Ollama）",
   "models.fix.ollama.linux": "sudo systemctl edit ollama.service\n[Service]\nEnvironment=\"OLLAMA_ORIGINS=chrome-extension://*\"\nsudo systemctl restart ollama",
   "panel.newChat": "新对话",
+  "panel.connectOutside": "连接到终端代理：由它继续这段对话",
+  "panel.connectWaiting": "正在等待终端代理使用浏览器。点击取消。",
   "panel.settings": "设置",
   "panel.website": "Nanobrowser 官网",
   "panel.empty": "有什么可以帮你的？",

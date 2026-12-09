@@ -63,6 +63,8 @@
   "models.fix.ollama.windows": "Settings → System → About → Advanced system settings → Environment Variables:\nOLLAMA_ORIGINS = chrome-extension://*\n(then quit and reopen Ollama)",
   "models.fix.ollama.linux": "sudo systemctl edit ollama.service\n[Service]\nEnvironment=\"OLLAMA_ORIGINS=chrome-extension://*\"\nsudo systemctl restart ollama",
   "panel.newChat": "New chat",
+  "panel.connectOutside": "Connect to terminal agent: it continues this chat",
+  "panel.connectWaiting": "Waiting for the terminal agent to use the browser. Click to cancel.",
   "panel.settings": "Settings",
   "panel.website": "Nanobrowser website",
   "panel.empty": "How can I help you?",

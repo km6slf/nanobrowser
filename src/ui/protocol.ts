@@ -75,7 +75,9 @@ export type PanelCommand =
   /** "Screenshot of this tab": taken through the layer, answered with an `attached` event. */
   | { type: 'screenshot-tab'; tabId: number; conversationId: string | null }
   /** Voice input was used, for the usage counts. */
-  | { type: 'voice-used' };
+  | { type: 'voice-used' }
+  /** Connect to terminal agent: the outside agent continues in this chat; or the user cancels a waiting one. */
+  | { type: 'connect-outside' | 'cancel-connect'; conversationId: string };
 
 /** A tool row of the activity block. */
 export interface ToolRow {
@@ -224,6 +226,11 @@ export type PanelEventBody =
   | { type: 'attached'; ref: AttachmentRef; preview?: string }
   /** The conversation this panel now shows: its tab's, a new one, or one opened from Recent tasks. */
   | { type: 'bound'; conversationId: string | null }
+  /**
+   * The conversation's link to an outside agent: the client it belongs to, whether the bridge is connected (so it can
+   * be connected), and whether it waits for a client to use the browser.
+   */
+  | { type: 'link'; client: string | null; connectable: boolean; waiting: boolean }
   | { type: 'export'; conversationId: string; filename: string; markdown: string }
   | { type: 'error'; message: string };
 

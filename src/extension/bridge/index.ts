@@ -18,7 +18,8 @@ export function startBridge(runs: RunManager): void {
   let connection: BridgeConnection | null = null;
   const sessions = new BridgeSessions({
     host: {
-      open: (client, hooks) => runs.openOutside(client, hooks),
+      open: (client, hooks, adopt) => runs.openOutside(client, hooks, adopt),
+      takeContext: conversationId => runs.takeContextOutside(conversationId),
       close: conversationId => runs.closeOutside(conversationId),
       note: (conversationId, text) => runs.noteOutside(conversationId, text),
       transcript: (conversationId, entries) => runs.transcriptOutside(conversationId, entries),
@@ -40,12 +41,20 @@ export function startBridge(runs: RunManager): void {
     status: status => {
       last = status;
       report();
+      runs.bridgeChanged();
       if (status.state === 'off') void chrome.alarms?.clear(ALARM);
       else void chrome.alarms?.create(ALARM, { periodInMinutes: 0.5 });
     },
     extensionVersion: chrome.runtime.getManifest().version,
     browser: /\bEdg\//.test(navigator.userAgent) ? 'edge' : 'chrome',
   });
+
+  runs.bridge = {
+    connected: () => last.state === 'connected',
+    connect: conversationId => sessions.connect(conversationId),
+    cancel: conversationId => sessions.cancel(conversationId),
+    waiting: conversationId => sessions.waiting(conversationId),
+  };
 
   bridgeStorage.subscribe(() => void connection?.sync());
   chrome.alarms?.onAlarm.addListener(alarm => {

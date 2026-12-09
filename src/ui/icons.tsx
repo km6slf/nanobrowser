@@ -30,6 +30,14 @@ export const NewChatIcon = (p: IconProps) => (
   </Svg>
 );
 
+/** Connect to terminal agent: a prompt in a window. */
+export const TerminalIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="3" y="4.5" width="18" height="15" rx="2" />
+    <path d="M7 10l3 2.5L7 15M12.5 15H17" />
+  </Svg>
+);
+
 /** History: a clock with an arrow turning back. */
 export const HistoryIcon = (p: IconProps) => (
   <Svg {...p}>

@@ -107,7 +107,8 @@ export function stepNote(client: string, tool: string, args: Record<string, unkn
 
 /** What the bridge needs from the RunManager. */
 export interface BridgeHost {
-  open(client: string, hooks: OutsideHooks): Promise<{ conversationId: string; session: Session }>;
+  /** The client's conversation: a new one, or `adopt`, a chat the user connected to it, when it can be. */
+  open(client: string, hooks: OutsideHooks, adopt?: string): Promise<{ conversationId: string; session: Session }>;
   close(conversationId: string): Promise<void>;
   note(conversationId: string, text: string): void;
   /** Messages of the agent's own conversation in its terminal, shown in the conversation here. */
@@ -117,6 +118,8 @@ export interface BridgeHost {
    * conversation, and the agent works there instead of in a new tab. Null when there is no such tab.
    */
   reuseTab?(conversationId: string, url: string): Promise<{ tabId: number; url: string } | null>;
+  /** The earlier chat of a conversation the user connected, once: it goes with the next result. */
+  takeContext?(conversationId: string): string | null;
   /** The agent is about to work in this tab: while the user watches the task, it becomes the visible tab. */
   follow?(conversationId: string, tabId: number): Promise<void>;
 }
@@ -165,6 +168,8 @@ interface Entry {
   client: BridgeClient;
   /** The client's conversation, opened at its first call; null again after the user deletes it. */
   conversation: Promise<{ conversationId: string; session: Session }> | null;
+  /** When it last used the browser, to choose the one a chat connects to. */
+  used: number;
 }
 
 interface Call {
@@ -182,8 +187,40 @@ export class BridgeSessions {
   #features = new Set<string>();
   #prompts = new Map<string, { resolve: (outcome: PromptOutcome) => void; timer: ReturnType<typeof setTimeout> }>();
   #promptSeq = 0;
+  /** A chat the user connected while no client used the browser: the next client to use it takes it up. */
+  #claim: string | null = null;
 
   constructor(private readonly deps: BridgeSessionDeps) {}
+
+  /**
+   * Connect to terminal agent: the client that used the browser last continues in this chat instead of its own
+   * conversation, which stays in history. With no client yet, the chat waits for the next one.
+   */
+  async connect(conversationId: string): Promise<'connected' | 'waiting'> {
+    const entry = [...this.#entries.values()].sort((a, b) => b.used - a.used)[0];
+    if (!entry) {
+      this.#claim = conversationId;
+      return 'waiting';
+    }
+    const id = entry.client.session;
+    const current = await entry.conversation?.catch(() => null);
+    if (current?.conversationId === conversationId) return 'connected';
+    for (const [callId, call] of this.#calls) if (call.session === id) this.#end(callId, call);
+    entry.conversation = null;
+    if (current) await this.deps.host.close(current.conversationId).catch(() => undefined);
+    this.#claim = conversationId;
+    await this.#conversation(id, entry);
+    return 'connected';
+  }
+
+  /** The user cancelled a connection still waiting for a client. */
+  cancel(conversationId: string): void {
+    if (this.#claim === conversationId) this.#claim = null;
+  }
+
+  waiting(conversationId: string): boolean {
+    return this.#claim === conversationId;
+  }
 
   clients(): BridgeClient[] {
     return [...this.#entries.values()].map(e => e.client);
@@ -284,10 +321,8 @@ export class BridgeSessions {
 
   async #open(id: string, client: string): Promise<void> {
     if (!this.#entries.has(id)) {
-      this.#entries.set(id, {
-        client: { session: id, client, since: (this.deps.now ?? Date.now)() },
-        conversation: null,
-      });
+      const now = (this.deps.now ?? Date.now)();
+      this.#entries.set(id, { client: { session: id, client, since: now }, conversation: null, used: now });
       this.deps.onClients?.(this.clients());
     }
     this.deps.send({ type: 'session.opened', session: id });
@@ -313,27 +348,33 @@ export class BridgeSessions {
   /** The client's conversation, opened on first use. */
   #conversation(id: string, entry: Entry): Promise<{ conversationId: string; session: Session }> {
     if (!entry.conversation) {
-      entry.conversation = this.deps.host.open(entry.client.client, {
-        stopped: () => {
-          for (const call of this.#calls.values()) {
-            if (call.session !== id) continue;
-            call.stopped = true;
-            call.abort.abort();
-          }
+      const adopt = this.#claim ?? undefined;
+      this.#claim = null;
+      entry.conversation = this.deps.host.open(
+        entry.client.client,
+        {
+          stopped: () => {
+            for (const call of this.#calls.values()) {
+              if (call.session !== id) continue;
+              call.stopped = true;
+              call.abort.abort();
+            }
+          },
+          waiting: open => {
+            for (const [callId, call] of this.#calls) {
+              if (call.session !== id) continue;
+              clearTimeout(call.timer);
+              call.timer = setTimeout(() => call.abort.abort(), open ? BRIDGE_MAX_DEADLINE_MS : call.deadlineMs);
+              if (open) this.deps.send({ type: 'progress', id: callId, state: 'awaiting_user', card: 'approve' });
+            }
+          },
+          ended: () => {
+            entry.conversation = null;
+          },
+          prompt: text => this.#prompt(id, text),
         },
-        waiting: open => {
-          for (const [callId, call] of this.#calls) {
-            if (call.session !== id) continue;
-            clearTimeout(call.timer);
-            call.timer = setTimeout(() => call.abort.abort(), open ? BRIDGE_MAX_DEADLINE_MS : call.deadlineMs);
-            if (open) this.deps.send({ type: 'progress', id: callId, state: 'awaiting_user', card: 'approve' });
-          }
-        },
-        ended: () => {
-          entry.conversation = null;
-        },
-        prompt: text => this.#prompt(id, text),
-      });
+        adopt,
+      );
       entry.conversation.catch(() => {
         entry.conversation = null;
       });
@@ -362,6 +403,7 @@ export class BridgeSessions {
       stopped: false,
     };
     this.#calls.set(message.id, call);
+    entry.used = (this.deps.now ?? Date.now)();
     try {
       const { conversationId, session } = await this.#conversation(message.session, entry);
       if (!isReadOnly(spec, message.args)) {
@@ -394,6 +436,13 @@ export class BridgeSessions {
       if (abort.signal.aborted && !result.ok) {
         return fail('CANCELLED', 'The call was cancelled or ran past its deadline.');
       }
+      // A chat the user connected: its earlier messages go once, with the first result that worked.
+      const context = result.ok ? this.deps.host.takeContext?.(conversationId) : null;
+      if (context)
+        result = {
+          ...result,
+          text: `${context}\n\n${result.text}`,
+        };
       this.deps.send(resultMessage(message.id, message.tool, result));
     } catch (error) {
       if (call.stopped)

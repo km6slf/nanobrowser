@@ -107,7 +107,7 @@ describe('bridge tools', () => {
 
 function fakeHost() {
   const calls: Array<{ tool: string; args: unknown; signal?: AbortSignal }> = [];
-  const opened: Array<{ client: string; hooks: OutsideHooks }> = [];
+  const opened: Array<{ client: string; hooks: OutsideHooks; adopt?: string }> = [];
   const closed: string[] = [];
   const notes: string[] = [];
   const transcripts: Array<{ conversationId: string; entries: unknown[] }> = [];
@@ -126,9 +126,9 @@ function fakeHost() {
     },
   } as unknown as Session;
   const host: BridgeHost = {
-    open: async (client, hooks) => {
-      opened.push({ client, hooks });
-      return { conversationId: `c${opened.length}`, session };
+    open: async (client, hooks, adopt) => {
+      opened.push({ client, hooks, ...(adopt ? { adopt } : {}) });
+      return { conversationId: adopt ?? `c${opened.length}`, session };
     },
     close: async id => void closed.push(id),
     note: (_id, text) => void notes.push(text),
@@ -369,6 +369,46 @@ describe('BridgeSessions', () => {
     const list = { action: 'list', tabId: 6 };
     await s.handle({ type: 'call', id: '2', session: 'a', tool: 'tabs', args: list, deadlineMs: 1000 });
     expect(followed).toEqual([5]);
+  });
+
+  it('connects a chat to the client that used the browser last, its own conversation closing', async () => {
+    const { s, sent, fake } = sessions();
+    let context: string | null = null;
+    fake.host.takeContext = () => {
+      const taken = context;
+      context = null;
+      return taken;
+    };
+    await s.handle({ type: 'session.open', session: 'a', client: 'opencode' });
+    await s.handle({ type: 'call', id: '1', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
+    context = 'EARLIER';
+    expect(await s.connect('chat')).toBe('connected');
+    expect(fake.closed).toEqual(['c1']);
+    expect(fake.opened.map(o => o.adopt)).toEqual([undefined, 'chat']);
+    // Connecting again to the same chat changes nothing.
+    expect(await s.connect('chat')).toBe('connected');
+    expect(fake.opened).toHaveLength(2);
+    // The earlier chat goes once, with the next result.
+    await s.handle({ type: 'call', id: '2', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
+    await s.handle({ type: 'call', id: '3', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
+    const texts = sent
+      .filter(m => m.type === 'result')
+      .map(m => (m as Extract<ExtensionMessage, { type: 'result'; ok: true }>).content[0])
+      .map(c => (c as { text: string }).text);
+    expect(texts).toEqual(['«read»', 'EARLIER\n\n«read»', '«read»']);
+  });
+
+  it('keeps a connected chat for the next client to use the browser when none has, until cancelled', async () => {
+    const { s, fake } = sessions();
+    expect(await s.connect('chat')).toBe('waiting');
+    expect(s.waiting('chat')).toBe(true);
+    s.cancel('chat');
+    expect(s.waiting('chat')).toBe(false);
+    expect(await s.connect('chat')).toBe('waiting');
+    await s.handle({ type: 'session.open', session: 'a', client: 'opencode' });
+    await s.handle({ type: 'call', id: '1', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
+    expect(fake.opened.map(o => o.adopt)).toEqual(['chat']);
+    expect(s.waiting('chat')).toBe(false);
   });
 
   it('takes the same site as the same scheme, host and port', () => {

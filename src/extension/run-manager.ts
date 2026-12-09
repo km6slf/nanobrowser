@@ -7,8 +7,9 @@ import type { Session, UserStepDetails } from '@src/browser-control';
 import { agentSystemPrompt } from '@src/agent/prompt';
 import { toolsForRun } from '@src/agent/tools';
 import { assistantDisplay, toDisplay, userDisplay } from '@src/agent/display';
-import type { TranscriptEntry } from './bridge/protocol';
+import { BRIDGE_MAX_PROMPT, type TranscriptEntry } from './bridge/protocol';
 import { sameSite } from './bridge/sessions';
+import { handoverText, withoutHandover, type HandoverLine } from './bridge/handover';
 import {
   activeBranch,
   appendEntry,
@@ -77,6 +78,16 @@ export interface PanelConnection {
   unsubscribe?: () => void;
 }
 
+/** The MCP bridge, for Connect to terminal agent (set by startBridge). */
+export interface BridgeControl {
+  /** The bridge program is connected. */
+  connected(): boolean;
+  /** The outside agent that used the browser last continues in this chat, or the next one will. */
+  connect(conversationId: string): Promise<'connected' | 'waiting'>;
+  cancel(conversationId: string): void;
+  waiting(conversationId: string): boolean;
+}
+
 /** What an outside agent's bridge hears from its conversation (src/extension/bridge). */
 export interface OutsideHooks {
   /** The user pressed Stop, or Cancel on Chrome's debugger bar: the pending calls end. */
@@ -135,8 +146,12 @@ export class RunManager {
       seen: Set<string>;
       /** The terminal's first message named the task. */
       titled?: boolean;
+      /** A chat the user connected: its earlier messages, not yet given to the agent. */
+      context?: string;
     }
   >();
+  /** The MCP bridge, once it started. */
+  bridge: BridgeControl | null = null;
 
   constructor() {
     this.scope = new TabScope({
@@ -369,13 +384,23 @@ export class RunManager {
    * agent's steps and the write cards the permission policy asks for, and Stop ends the pending call. Its session has
    * neither the `human` nor the `files` capability: hand-overs come back to the agent as the user's step.
    */
-  async openOutside(client: string, hooks: OutsideHooks): Promise<{ conversationId: string; session: Session }> {
+  async openOutside(
+    client: string,
+    hooks: OutsideHooks,
+    adopt?: string,
+  ): Promise<{ conversationId: string; session: Session }> {
     const controller = await controllerReady;
     await this.permissions.ready();
-    const conversation = await createConversation({ mode: 'ask', title: titleFrom(client) });
+    // A chat the user connected (Connect to terminal agent) becomes the agent's, in Ask mode, unless a run works in it.
+    const taken = adopt && !this.#outside.has(adopt) && !this.#runs.has(adopt) ? await getConversation(adopt) : null;
+    const conversation = taken
+      ? taken.mode === 'ask'
+        ? taken
+        : ((await updateConversation(taken.id, { mode: 'ask' })) ?? taken)
+      : await createConversation({ mode: 'ask', title: titleFrom(client) });
     const conversationId = conversation.id;
-    this.#modes.set(conversationId, conversation.mode);
-    this.#outside.set(conversationId, { ...hooks, client, seen: new Set() });
+    this.#modes.set(conversationId, 'ask');
+    this.#outside.set(conversationId, { ...hooks, client, seen: new Set(), ...(taken ? { titled: true } : {}) });
     const session = createAgentSession(controller, {
       capabilities: [],
       decideWrite: question => this.permissions.decide(this.#modes.get(conversationId) ?? 'ask', question),
@@ -388,7 +413,81 @@ export class RunManager {
       },
     });
     this.#sessions.set(conversationId, session);
+    if (taken) {
+      for (const tabId of await this.scope.tabsOf(conversationId)) await session.share(tabId).catch(() => undefined);
+      const lines: HandoverLine[] = [];
+      for (const entry of await activeBranch(conversationId)) {
+        if (entry.type !== 'message') continue;
+        const { role, parts } = entry.message as { role: string; parts: Array<{ type: string; text?: string }> };
+        if (role !== 'user' && role !== 'assistant') continue;
+        const text = parts.map(part => (part.type === 'text' ? (part.text ?? '') : '')).join('');
+        if (text.trim()) lines.push({ role, text });
+      }
+      const outside = this.#outside.get(conversationId);
+      const context = handoverText(lines);
+      if (outside && context) outside.context = context;
+      if (conversation !== taken) this.emit(conversationId, { type: 'conversation', conversation });
+      await this.#notice(
+        conversationId,
+        `Connected to ${client}. It continues this chat in Ask mode, and what you type here goes to its terminal.`,
+        'info',
+      );
+    }
+    this.#emitLink(conversationId);
+    // A chat that could not be taken (a run works in it) is no longer waiting: its panel says so.
+    if (adopt && !taken) this.#emitLink(adopt);
     return { conversationId, session };
+  }
+
+  /** The earlier chat of a conversation the user connected, given to the agent once. */
+  takeContextOutside(conversationId: string): string | null {
+    const outside = this.#outside.get(conversationId);
+    const context = outside?.context ?? null;
+    if (outside) outside.context = undefined;
+    return context;
+  }
+
+  /** The bridge connected or went away: the panels say whether a chat can be connected. */
+  bridgeChanged(): void {
+    for (const connection of this.connections) {
+      if (connection.conversationId) {
+        this.journal.direct(connection.conversationId, connection.sink, this.#link(connection.conversationId));
+      }
+    }
+  }
+
+  #link(conversationId: string) {
+    return {
+      type: 'link' as const,
+      client: this.#outside.get(conversationId)?.client ?? null,
+      connectable: this.bridge?.connected() ?? false,
+      waiting: this.bridge?.waiting(conversationId) ?? false,
+    };
+  }
+
+  #emitLink(conversationId: string): void {
+    this.emit(conversationId, this.#link(conversationId));
+  }
+
+  /** Connect to terminal agent, from the panel. */
+  async #connectOutside(connection: PanelConnection, conversationId: string): Promise<void> {
+    const fail = (message: string) =>
+      this.journal.direct(connection.conversationId, connection.sink, { type: 'error', message });
+    if (this.#outside.has(conversationId)) return this.#emitLink(conversationId);
+    if (!this.bridge?.connected()) {
+      return fail('No terminal agent is connected. Turn on the bridge in Settings → Outside agents.');
+    }
+    if (this.#runs.has(conversationId)) return fail('Stop the agent working in this chat before connecting it.');
+    if (!(await getConversation(conversationId))) return;
+    const state = await this.bridge.connect(conversationId);
+    if (state === 'waiting') {
+      await this.#notice(
+        conversationId,
+        'Waiting for the terminal agent: this chat connects to the next session that uses the browser.',
+        'info',
+      );
+    }
+    this.#emitLink(conversationId);
   }
 
   /**
@@ -410,6 +509,7 @@ export class RunManager {
     const outside = this.#outside.get(conversationId);
     if (!outside) return;
     this.#outside.delete(conversationId);
+    this.#emitLink(conversationId);
     await this.scope.status(conversationId, 'idle', outside.client).catch(() => undefined);
     this.broker.withdrawAll(conversationId);
     this.#modes.delete(conversationId);
@@ -426,9 +526,11 @@ export class RunManager {
     for (const item of entries) {
       if (outside.seen.has(item.id) || !item.text.trim()) continue;
       outside.seen.add(item.id);
+      // A message sent with a connected chat's earlier messages is shown as the user typed it.
+      const text = item.role === 'user' ? withoutHandover(item.text) : item.text;
       const entry = await appendEntry(conversationId, {
         type: 'message',
-        message: { role: item.role, parts: [{ type: 'text', text: item.text }] },
+        message: { role: item.role, parts: [{ type: 'text', text }] },
         ...(item.role === 'assistant' ? { meta: { model: { providerId: 'outside', model: outside.client } } } : {}),
       });
       this.emit(conversationId, {
@@ -492,12 +594,17 @@ export class RunManager {
     const outside = this.#outside.get(conversationId);
     if (!outside) return;
     if (!text) return;
-    const outcome = await outside.prompt(text).catch((error: unknown) => ({
+    // A chat the user connected: its earlier messages go with the first message, when they fit.
+    const context = outside.context;
+    const withContext = context && text.length + context.length + 2 <= BRIDGE_MAX_PROMPT;
+    if (withContext) outside.context = undefined;
+    const outcome = await outside.prompt(withContext ? `${text}\n\n${context}` : text).catch((error: unknown) => ({
       ok: false,
       message: error instanceof Error ? error.message : String(error),
     }));
     // A message that arrived comes back with the terminal's transcript, in its place there.
     if (outcome.ok) return;
+    if (withContext && !outside.context) outside.context = context;
     this.journal.direct(conversationId, sink, {
       type: 'error',
       message: `Not sent to ${outside.client}: ${outcome.message ?? 'the terminal did not take it.'}`,
@@ -745,6 +852,12 @@ export class RunManager {
         return this.#rebranch(connection, command.conversationId, command.type, command.entryId, command.text);
       case 'retry':
         return this.#rebranch(connection, command.conversationId, 'retry');
+      case 'connect-outside':
+        return this.#connectOutside(connection, command.conversationId);
+      case 'cancel-connect':
+        this.bridge?.cancel(command.conversationId);
+        this.#emitLink(command.conversationId);
+        return;
       case 'new-chat': {
         // The panel asks first when its own conversation works; a panel that shows another one, opened from Recent
         // tasks, cannot know, so the worker refuses while the tab's conversation works in it.
@@ -900,6 +1013,7 @@ export class RunManager {
       type: 'tabs',
       tabs: await this.scope.scopeTabs(conversationId),
     });
+    this.journal.direct(conversationId, connection.sink, this.#link(conversationId));
     this.#deliverSelections(connection, tabId);
     this.#handBack(conversationId, connection);
   }
