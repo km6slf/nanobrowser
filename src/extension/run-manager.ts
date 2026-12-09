@@ -113,6 +113,11 @@ export class RunManager {
   #queues = new Map<string, QueuedMessage[]>();
   /** The open panels, for what goes to one tab's panel only (a selection). */
   readonly connections = new Set<PanelConnection>();
+  /**
+   * The conversation the user last looked at in each window. A tab with no conversation of its own shows it in its
+   * panel, so the view stays the same from tab to tab; the tab joins only if the user sends from it. Null after New chat.
+   */
+  #viewing = new Map<number, string | null>();
   /** Selections for a tab whose panel is not open yet, delivered when it subscribes. */
   #selections = new Map<number, Array<{ text: string; url: string; title: string }>>();
   /**
@@ -164,12 +169,32 @@ export class RunManager {
       const conversationId = this.#conversationOfSessionTab(source.tabId);
       if (conversationId) this.#stop(conversationId);
     });
+    // The panel of the tab the user switches to shows the conversation they were looking at.
+    chrome.tabs.onActivated?.addListener(({ tabId, windowId }) => {
+      void this.#showOnTab(tabId, windowId).catch(() => undefined);
+    });
+    chrome.windows?.onRemoved?.addListener(windowId => this.#viewing.delete(windowId));
     // A site the user blocks is refused in every open session at once.
     this.permissions.onBlockedChange(() => {
       for (const session of this.#sessions.values()) {
         void session.setUrlPolicy({ allow: [], deny: [], blocked: this.permissions.blockedSites() });
       }
     });
+  }
+
+  /**
+   * The user switched to this tab. Its panel follows the conversation they were looking at in the window, unless the
+   * tab has a conversation of its own: then what its panel shows becomes the one they look at.
+   */
+  async #showOnTab(tabId: number, windowId: number): Promise<void> {
+    const panels = [...this.connections].filter(c => c.tabId === tabId);
+    if (!panels.length) return;
+    if (await this.scope.conversationOf(tabId)) {
+      this.#viewing.set(windowId, panels[0].conversationId);
+      return;
+    }
+    const wanted = this.#viewing.get(windowId) ?? null;
+    for (const panel of panels) if (panel.conversationId !== wanted) await this.#subscribe(panel, tabId, wanted);
   }
 
   /** The scope changed: the panels get the new list, and a session in a run gains or loses the tab. */
@@ -732,6 +757,8 @@ export class RunManager {
           return;
         }
         await this.scope.detach(command.tabId);
+        const window = (await chrome.tabs.get(command.tabId).catch(() => null))?.windowId;
+        if (window !== undefined) this.#viewing.set(window, null);
         return this.#subscribe(connection, command.tabId, null);
       }
       case 'set-mode':
@@ -826,12 +853,19 @@ export class RunManager {
     sinceSeq?: number,
   ): Promise<void> {
     connection.tabId = tabId;
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    // A tab with no conversation of its own shows the one the user is looking at in its window.
     const conversationId =
-      requested !== undefined && requested !== null ? requested : await this.scope.conversationOf(tabId);
+      (requested !== undefined && requested !== null ? requested : await this.scope.conversationOf(tabId)) ??
+      (tab ? (this.#viewing.get(tab.windowId) ?? null) : null);
     connection.unsubscribe?.();
     connection.unsubscribe = undefined;
     connection.conversationId = conversationId;
-    if (!conversationId || !(await getConversation(conversationId))) {
+    const exists = conversationId ? Boolean(await getConversation(conversationId)) : false;
+    if (tab?.active && connection.conversationId === conversationId) {
+      this.#viewing.set(tab.windowId, exists ? conversationId : null);
+    }
+    if (!conversationId || !exists) {
       connection.conversationId = null;
       this.journal.direct(null, connection.sink, { type: 'bound', conversationId: null });
       this.journal.direct(null, connection.sink, {
