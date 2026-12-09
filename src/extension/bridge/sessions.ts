@@ -7,8 +7,8 @@
 import { TOOL_SPECS, argsJsonSchema, isReadOnly, toolSpec } from '@src/browser-control';
 import type { Result, ScreenshotData, Session } from '@src/browser-control';
 import type { OutsideHooks } from '../run-manager';
-import { BRIDGE_MAX_DEADLINE_MS } from './protocol';
-import type { BridgeTool, ExtensionMessage, ProgramMessage, ResultContent } from './protocol';
+import { BRIDGE_MAX_DEADLINE_MS, BRIDGE_MAX_PROMPT } from './protocol';
+import type { BridgeTool, ExtensionMessage, ProgramMessage, ResultContent, TranscriptEntry } from './protocol';
 import type { BridgeClient } from '@src/store/bridge';
 
 /**
@@ -110,6 +110,16 @@ export interface BridgeHost {
   open(client: string, hooks: OutsideHooks): Promise<{ conversationId: string; session: Session }>;
   close(conversationId: string): Promise<void>;
   note(conversationId: string, text: string): void;
+  /** Messages of the agent's own conversation in its terminal, shown in the conversation here. */
+  transcript(conversationId: string, entries: TranscriptEntry[]): Promise<void>;
+}
+
+/** How long a message for the terminal waits for the program to say whether it arrived. */
+const PROMPT_WAIT_MS = 20_000;
+
+export interface PromptOutcome {
+  ok: boolean;
+  message?: string;
 }
 
 export interface BridgeSessionDeps {
@@ -137,11 +147,19 @@ interface Call {
 export class BridgeSessions {
   #entries = new Map<string, Entry>();
   #calls = new Map<string, Call>();
+  /** What the connected program offers beyond tool calls (its `welcome`). */
+  #features = new Set<string>();
+  #prompts = new Map<string, { resolve: (outcome: PromptOutcome) => void; timer: ReturnType<typeof setTimeout> }>();
+  #promptSeq = 0;
 
   constructor(private readonly deps: BridgeSessionDeps) {}
 
   clients(): BridgeClient[] {
     return [...this.#entries.values()].map(e => e.client);
+  }
+
+  setFeatures(features: readonly string[]): void {
+    this.#features = new Set(features);
   }
 
   async handle(message: ProgramMessage): Promise<void> {
@@ -155,6 +173,13 @@ export class BridgeSessions {
       case 'cancel':
         this.#calls.get(message.id)?.abort.abort();
         return;
+      case 'transcript':
+        return this.#transcript(message.session, message.entries);
+      case 'prompt.result':
+        return this.#settlePrompt(message.id, {
+          ok: message.ok,
+          ...(message.message ? { message: message.message } : {}),
+        });
       default:
         return;
     }
@@ -162,7 +187,50 @@ export class BridgeSessions {
 
   /** The connection is gone: every call is aborted and every session closed. */
   async closeAll(): Promise<void> {
+    for (const id of [...this.#prompts.keys()]) {
+      this.#settlePrompt(id, { ok: false, message: 'The connection to the terminal closed.' });
+    }
     await Promise.all([...this.#entries.keys()].map(id => this.#close(id)));
+  }
+
+  /** The agent's own conversation, shown in its conversation here (opened now if this comes before any call). */
+  async #transcript(id: string, entries: TranscriptEntry[]): Promise<void> {
+    const entry = this.#entries.get(id);
+    if (!entry || !entries.length) return;
+    const opened = await this.#conversation(id, entry).catch(() => null);
+    if (!opened) return;
+    await this.deps.host
+      .transcript(opened.conversationId, entries)
+      .catch((error: unknown) => console.warn('[bridge] transcript not shown:', error));
+  }
+
+  /** Sends what the user typed in the session's conversation to the agent's terminal. */
+  #prompt(session: string, text: string): Promise<PromptOutcome> {
+    if (!this.#features.has('prompt')) {
+      return Promise.resolve({
+        ok: false,
+        message: 'This outside agent cannot take messages from the browser. Update local-browser-agent to send them.',
+      });
+    }
+    const message = text.trim().slice(0, BRIDGE_MAX_PROMPT);
+    if (!message) return Promise.resolve({ ok: false, message: 'The message is empty.' });
+    const id = `prompt-${++this.#promptSeq}`;
+    return new Promise(resolve => {
+      const timer = setTimeout(
+        () => this.#settlePrompt(id, { ok: false, message: 'The terminal did not answer.' }),
+        PROMPT_WAIT_MS,
+      );
+      this.#prompts.set(id, { resolve, timer });
+      this.deps.send({ type: 'prompt', id, session, text: message });
+    });
+  }
+
+  #settlePrompt(id: string, outcome: PromptOutcome): void {
+    const pending = this.#prompts.get(id);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.#prompts.delete(id);
+    pending.resolve(outcome);
   }
 
   async #open(id: string, client: string): Promise<void> {
@@ -215,6 +283,7 @@ export class BridgeSessions {
         ended: () => {
           entry.conversation = null;
         },
+        prompt: text => this.#prompt(id, text),
       });
       entry.conversation.catch(() => {
         entry.conversation = null;

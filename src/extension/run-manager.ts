@@ -6,7 +6,8 @@ import type { HostPort } from '@src/agent/ports';
 import type { Session, UserStepDetails } from '@src/browser-control';
 import { agentSystemPrompt } from '@src/agent/prompt';
 import { toolsForRun } from '@src/agent/tools';
-import { toDisplay } from '@src/agent/display';
+import { assistantDisplay, toDisplay, userDisplay } from '@src/agent/display';
+import type { TranscriptEntry } from './bridge/protocol';
 import {
   activeBranch,
   appendEntry,
@@ -83,6 +84,8 @@ export interface OutsideHooks {
   waiting(open: boolean): void;
   /** The conversation was deleted: the agent's next call opens a new one. */
   ended(): void;
+  /** Sends what the user typed in the conversation to the agent's terminal, as the user's message there. */
+  prompt(text: string): Promise<{ ok: boolean; message?: string }>;
 }
 
 interface ActiveRun {
@@ -117,7 +120,17 @@ export class RunManager {
    */
   #returned = new Map<string, QueuedMessage[]>();
   /** Conversations an outside agent works in through the MCP bridge; no loop runs in them while it is connected. */
-  #outside = new Map<string, OutsideHooks & { client: string; announced?: boolean }>();
+  #outside = new Map<
+    string,
+    OutsideHooks & {
+      client: string;
+      announced?: boolean;
+      /** Transcript ids already shown, so a catch-up after a reconnect adds only what is new. */
+      seen: Set<string>;
+      /** The terminal's first message named the task. */
+      titled?: boolean;
+    }
+  >();
 
   constructor() {
     this.scope = new TabScope({
@@ -336,7 +349,7 @@ export class RunManager {
     const conversation = await createConversation({ mode: 'ask', title: titleFrom(client) });
     const conversationId = conversation.id;
     this.#modes.set(conversationId, conversation.mode);
-    this.#outside.set(conversationId, { ...hooks, client });
+    this.#outside.set(conversationId, { ...hooks, client, seen: new Set() });
     const session = createAgentSession(controller, {
       capabilities: [],
       decideWrite: question => this.permissions.decide(this.#modes.get(conversationId) ?? 'ask', question),
@@ -373,6 +386,53 @@ export class RunManager {
     this.broker.withdrawAll(conversationId);
     this.#modes.delete(conversationId);
     await this.#closeSession(conversationId);
+  }
+
+  /**
+   * Messages of the outside agent's own conversation in its terminal: the user's words there and the agent's replies,
+   * shown here as the conversation's messages. The agent works in the terminal; no loop runs on them here.
+   */
+  async transcriptOutside(conversationId: string, entries: TranscriptEntry[]): Promise<void> {
+    const outside = this.#outside.get(conversationId);
+    if (!outside) return;
+    for (const item of entries) {
+      if (outside.seen.has(item.id) || !item.text.trim()) continue;
+      outside.seen.add(item.id);
+      const entry = await appendEntry(conversationId, {
+        type: 'message',
+        message: { role: item.role, parts: [{ type: 'text', text: item.text }] },
+        ...(item.role === 'assistant' ? { meta: { model: { providerId: 'outside', model: outside.client } } } : {}),
+      });
+      this.emit(conversationId, {
+        type: 'message_end',
+        entry: entry.message.role === 'user' ? userDisplay(entry) : assistantDisplay(entry),
+      });
+      if (item.role === 'user' && !outside.titled) {
+        outside.titled = true;
+        const conversation = await getConversation(conversationId);
+        if (conversation && !conversation.titleByUser) {
+          const updated = await updateConversation(conversationId, { title: titleFrom(item.text) });
+          if (updated) this.emit(conversationId, { type: 'conversation', conversation: updated });
+        }
+      }
+    }
+  }
+
+  /** A message the user typed in an outside agent's conversation goes to the agent's terminal. */
+  async #sendOutside(conversationId: string, text: string, sink: Sink): Promise<void> {
+    const outside = this.#outside.get(conversationId);
+    if (!outside) return;
+    if (!text) return;
+    const outcome = await outside.prompt(text).catch((error: unknown) => ({
+      ok: false,
+      message: error instanceof Error ? error.message : String(error),
+    }));
+    // A message that arrived comes back with the terminal's transcript, in its place there.
+    if (outcome.ok) return;
+    this.journal.direct(conversationId, sink, {
+      type: 'error',
+      message: `Not sent to ${outside.client}: ${outcome.message ?? 'the terminal did not take it.'}`,
+    });
   }
 
   /** A step of an outside agent, as a note in its conversation. */
@@ -898,10 +958,9 @@ export class RunManager {
     let conversation: Conversation | undefined;
     if (command.conversationId) {
       conversation = await getConversation(command.conversationId);
-      // An outside agent works in this conversation: its session is the agent's until it leaves.
+      // An outside agent works in this conversation: what the user types goes to the agent's terminal.
       if (conversation && this.#outside.has(conversation.id)) {
-        this.journal.direct(conversation.id, connection.sink, { type: 'error', message: 'bridge.inUse' });
-        return;
+        return this.#sendOutside(conversation.id, text, connection.sink);
       }
       if (conversation && !(await this.#takeUp(connection, conversation.id))) return;
     }

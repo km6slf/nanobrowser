@@ -25,6 +25,24 @@ describe('bridge protocol', () => {
       deadlineMs: 30_000,
     });
     expect(parseProgramMessage('{"type":"session.open","session":"s"}')).toMatchObject({ client: 'client' });
+    expect(parseProgramMessage('{"type":"welcome","protocol":1}')).toEqual({
+      type: 'welcome',
+      protocol: 1,
+      features: [],
+    });
+  });
+
+  it('takes a transcript of user and assistant texts only, and bounded', () => {
+    const entry = { id: 'm', role: 'assistant', text: 'hi' };
+    expect(parseProgramMessage(JSON.stringify({ type: 'transcript', session: 's', entries: [entry] }))).toEqual({
+      type: 'transcript',
+      session: 's',
+      entries: [entry],
+    });
+    const system = { ...entry, role: 'system' };
+    expect(parseProgramMessage(JSON.stringify({ type: 'transcript', session: 's', entries: [system] }))).toBeNull();
+    const long = { ...entry, text: 'x'.repeat(64_001) };
+    expect(parseProgramMessage(JSON.stringify({ type: 'transcript', session: 's', entries: [long] }))).toBeNull();
   });
 
   it('drops anything malformed or unknown', () => {
@@ -90,6 +108,7 @@ function fakeHost() {
   const opened: Array<{ client: string; hooks: OutsideHooks }> = [];
   const closed: string[] = [];
   const notes: string[] = [];
+  const transcripts: Array<{ conversationId: string; entries: unknown[] }> = [];
   const session = {
     async call(tool: string, args: unknown, options: { signal?: AbortSignal } = {}) {
       calls.push({ tool, args, signal: options.signal });
@@ -111,8 +130,9 @@ function fakeHost() {
     },
     close: async id => void closed.push(id),
     note: (_id, text) => void notes.push(text),
+    transcript: async (conversationId, entries) => void transcripts.push({ conversationId, entries }),
   };
-  return { host, calls, opened, closed, notes };
+  return { host, calls, opened, closed, notes, transcripts };
 }
 
 function sessions() {
@@ -275,6 +295,40 @@ describe('BridgeSessions', () => {
     expect(sent.at(-1)).toMatchObject({ type: 'result', id: '1', ok: false, error: { code: 'SHORTCUT_REFUSED' } });
   });
 
+  it('shows the terminal’s messages in the session’s conversation, opening it if needed', async () => {
+    const { s, fake } = sessions();
+    await s.handle({ type: 'session.open', session: 'a', client: 'opencode' });
+    const entries = [{ id: 'msg_1', role: 'user' as const, text: 'Find a mug' }];
+    await s.handle({ type: 'transcript', session: 'a', entries });
+    expect(fake.opened).toHaveLength(1);
+    expect(fake.transcripts).toEqual([{ conversationId: 'c1', entries }]);
+    await s.handle({ type: 'transcript', session: 'unknown', entries });
+    expect(fake.transcripts).toHaveLength(1);
+  });
+
+  it('sends what the user types to the terminal, when the program takes messages', async () => {
+    const { s, sent, fake } = sessions();
+    await s.handle({ type: 'session.open', session: 'a', client: 'opencode' });
+    await s.handle({ type: 'call', id: '1', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
+    const hooks = fake.opened[0]!.hooks;
+    // An older program says nothing about prompts: the message is refused here, with how to fix it.
+    expect(await hooks.prompt('hi')).toMatchObject({ ok: false, message: expect.stringMatching(/Update/) });
+    s.setFeatures(['transcript', 'prompt']);
+    const pending = hooks.prompt('  Use the blue one  ');
+    const prompt = sent.find(m => m.type === 'prompt') as Extract<ExtensionMessage, { type: 'prompt' }>;
+    expect(prompt).toMatchObject({ session: 'a', text: 'Use the blue one' });
+    await s.handle({ type: 'prompt.result', id: prompt.id, ok: true });
+    expect(await pending).toEqual({ ok: true });
+    const refused = hooks.prompt('again');
+    const second = sent.filter(m => m.type === 'prompt').at(-1) as Extract<ExtensionMessage, { type: 'prompt' }>;
+    await s.handle({ type: 'prompt.result', id: second.id, ok: false, message: 'gone' });
+    expect(await refused).toEqual({ ok: false, message: 'gone' });
+    // A message waiting when the connection closes is answered as not sent.
+    const cut = hooks.prompt('still there?');
+    await s.closeAll();
+    expect((await cut).ok).toBe(false);
+  });
+
   it('writes a short step note', () => {
     expect(stepNote('OpenCode', 'tabs', { action: 'open', intent: '  Open\nthe shop ' })).toBe(
       'OpenCode · tabs open: Open the shop',
@@ -320,6 +374,7 @@ function connection(settings: BridgeSettings) {
   const sessionsStub = {
     handle: async (m: unknown) => void handled.push(m),
     closeAll: vi.fn(async () => {}),
+    setFeatures: vi.fn(),
   } as unknown as BridgeSessions;
   const c = new BridgeConnection({
     settings: async () => current,

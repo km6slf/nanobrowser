@@ -15,8 +15,26 @@ export const CLOSE_REFUSED = { origin: 4403, token: 4401, protocol: 4426, timeou
 
 const id = z.string().min(1).max(64);
 
+/** Longest message the user can send from the panel to an outside agent's terminal. */
+export const BRIDGE_MAX_PROMPT = 20_000;
+/** Longest text of one transcript entry. */
+export const BRIDGE_MAX_TRANSCRIPT = 64_000;
+
+/** One message of the outside agent's own conversation: the user's words in the terminal, or the agent's reply. */
+const TranscriptEntrySchema = z.object({
+  id: z.string().min(1).max(128),
+  role: z.enum(['user', 'assistant']),
+  text: z.string().max(BRIDGE_MAX_TRANSCRIPT),
+});
+export type TranscriptEntry = z.infer<typeof TranscriptEntrySchema>;
+
 export const ProgramMessageSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('welcome'), protocol: z.number().int() }),
+  z.object({
+    type: z.literal('welcome'),
+    protocol: z.number().int(),
+    /** What the program offers beyond tool calls: 'transcript', 'prompt'. */
+    features: z.array(z.string().max(32)).max(16).default([]),
+  }),
   z.object({ type: z.literal('ping') }),
   z.object({ type: z.literal('pong') }),
   z.object({ type: z.literal('session.open'), session: id, client: z.string().max(80).default('client') }),
@@ -30,6 +48,10 @@ export const ProgramMessageSchema = z.discriminatedUnion('type', [
     deadlineMs: z.number().int().positive().max(BRIDGE_MAX_DEADLINE_MS).default(BRIDGE_DEFAULT_DEADLINE_MS),
   }),
   z.object({ type: z.literal('cancel'), id }),
+  /** The outside agent's conversation in its terminal, for the session's conversation here. Shown, never run. */
+  z.object({ type: z.literal('transcript'), session: id, entries: z.array(TranscriptEntrySchema).max(200) }),
+  /** Whether a message the user typed here reached the agent's terminal. */
+  z.object({ type: z.literal('prompt.result'), id, ok: z.boolean(), message: z.string().max(500).optional() }),
 ]);
 export type ProgramMessage = z.infer<typeof ProgramMessageSchema>;
 
@@ -67,6 +89,8 @@ export type ExtensionMessage =
   | { type: 'ping' }
   | { type: 'pong' }
   | { type: 'session.opened'; session: string }
+  /** The user typed a message in the session's conversation, for the outside agent. */
+  | { type: 'prompt'; id: string; session: string; text: string }
   | { type: 'progress'; id: string; state: 'awaiting_user'; card: 'approve' | 'user_step' }
   | { type: 'result'; id: string; ok: true; content: ResultContent[]; receipt?: unknown }
   | { type: 'result'; id: string; ok: false; error: { code: string; message: string } };

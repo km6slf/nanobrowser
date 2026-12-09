@@ -143,6 +143,7 @@ export class BridgeConnection {
         }
         this.#welcomed = true;
         this.#retryMs = RETRY_MIN_MS;
+        this.deps.sessions.setFeatures(message.features);
         this.deps.status({ state: 'connected' });
         this.#pingTimer = this.#timers.setInterval(() => this.send({ type: 'ping' }), PING_MS);
         return;
