@@ -4,6 +4,7 @@ import { parseProgramMessage, type ExtensionMessage } from '../bridge/protocol';
 import {
   BRIDGE_TOOLS,
   BridgeSessions,
+  samePage,
   bridgeTools,
   resultMessage,
   stepNote,
@@ -327,6 +328,47 @@ describe('BridgeSessions', () => {
     const cut = hooks.prompt('still there?');
     await s.closeAll();
     expect((await cut).ok).toBe(false);
+  });
+
+  it('works in the user’s tab when it already shows the page, else opens a new one', async () => {
+    const { s, sent, fake } = sessions();
+    const reused: string[] = [];
+    let offer: number | null = 7;
+    fake.host.reuseTab = async (_conversationId, url) => {
+      reused.push(url);
+      return offer;
+    };
+    await s.handle({ type: 'session.open', session: 'a', client: 'opencode' });
+    const open = { action: 'open', url: 'http://127.0.0.1:5179/shop/' };
+    await s.handle({ type: 'call', id: '1', session: 'a', tool: 'tabs', args: open, deadlineMs: 1000 });
+    expect(fake.calls.map(c => [c.tool, c.args])).toEqual([['tabs', { action: 'select', tabId: 7 }]]);
+    const first = sent.find(m => m.type === 'result') as Extract<ExtensionMessage, { type: 'result'; ok: true }>;
+    expect(first.content[0]).toMatchObject({ text: expect.stringMatching(/already has this page open in tab 7/) });
+    // navigate with no tab yet goes the same way.
+    await s.handle({
+      type: 'call',
+      id: '2',
+      session: 'a',
+      tool: 'navigate',
+      args: { url: 'http://x/' },
+      deadlineMs: 1000,
+    });
+    expect(fake.calls.slice(1).map(c => c.tool)).toEqual(['navigate', 'tabs']);
+    expect(fake.calls[2]!.args).toEqual({ action: 'select', tabId: 7 });
+    // No such tab: a new one opens.
+    offer = null;
+    await s.handle({ type: 'call', id: '3', session: 'a', tool: 'tabs', args: open, deadlineMs: 1000 });
+    expect(fake.calls.at(-1)).toMatchObject({ tool: 'tabs', args: open });
+    expect(reused).toEqual([open.url, 'http://x/', open.url]);
+  });
+
+  it('takes the same page as the same address without its fragment or final slash', () => {
+    expect(samePage('https://shop.example/cart/?a=1#top', 'https://shop.example/cart?a=1')).toBe(true);
+    expect(samePage('https://shop.example/cart', 'https://shop.example/cart?a=1')).toBe(false);
+    expect(samePage('https://shop.example/cart', 'http://shop.example/cart')).toBe(false);
+    expect(samePage('https://a.example/', 'https://b.example/')).toBe(false);
+    expect(samePage('chrome://settings', 'chrome://settings')).toBe(false);
+    expect(samePage('not a url', 'https://a.example/')).toBe(false);
   });
 
   it('writes a short step note', () => {

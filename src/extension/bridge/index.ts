@@ -22,6 +22,7 @@ export function startBridge(runs: RunManager): void {
       close: conversationId => runs.closeOutside(conversationId),
       note: (conversationId, text) => runs.noteOutside(conversationId, text),
       transcript: (conversationId, entries) => runs.transcriptOutside(conversationId, entries),
+      reuseTab: (conversationId, url) => runs.reuseTabOutside(conversationId, url),
     },
     send: message => connection?.send(message),
     onClients: list => {

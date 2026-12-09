@@ -112,6 +112,24 @@ export interface BridgeHost {
   note(conversationId: string, text: string): void;
   /** Messages of the agent's own conversation in its terminal, shown in the conversation here. */
   transcript(conversationId: string, entries: TranscriptEntry[]): Promise<void>;
+  /**
+   * The tab the user is looking at, if it already shows this page and no other conversation holds it: it joins the
+   * conversation, and the agent works there instead of in a new tab. Null when there is no such tab.
+   */
+  reuseTab?(conversationId: string, url: string): Promise<number | null>;
+}
+
+/** Whether two addresses are the same page: same origin, path and query; the fragment and a final slash aside. */
+export function samePage(a: string, b: string): boolean {
+  try {
+    const x = new URL(a);
+    const y = new URL(b);
+    if (!/^https?:$/.test(x.protocol) || x.protocol !== y.protocol) return false;
+    const path = (u: URL) => u.pathname.replace(/\/+$/, '');
+    return x.host === y.host && path(x) === path(y) && x.search === y.search;
+  } catch {
+    return false;
+  }
 }
 
 /** How long a message for the terminal waits for the program to say whether it arrived. */
@@ -202,6 +220,19 @@ export class BridgeSessions {
     await this.deps.host
       .transcript(opened.conversationId, entries)
       .catch((error: unknown) => console.warn('[bridge] transcript not shown:', error));
+  }
+
+  /** The user's tab instead of a new one, when it already shows the page: it joins and becomes the session's tab. */
+  async #reuse(conversationId: string, session: Session, url: string, signal: AbortSignal): Promise<Result | null> {
+    const tabId = await this.deps.host.reuseTab?.(conversationId, url).catch(() => null);
+    if (tabId === null || tabId === undefined || signal.aborted) return null;
+    const selected = await session.call('tabs', { action: 'select', tabId }, { signal });
+    if (!selected.ok) return null;
+    return {
+      ...selected,
+      text: `The user already has this page open in tab ${tabId}, so it joined this task instead of a new tab. Work in tab ${tabId}.
+${selected.text}`,
+    };
   }
 
   /** Sends what the user typed in the session's conversation to the agent's terminal. */
@@ -318,16 +349,21 @@ export class BridgeSessions {
       if (!isReadOnly(spec, message.args)) {
         this.deps.host.note(conversationId, stepNote(entry.client.client, message.tool, message.args));
       }
-      let result = await session.call(message.tool, message.args, { signal: abort.signal });
+      const opening = message.tool === 'tabs' && message.args.action === 'open' && typeof message.args.url === 'string';
+      let result =
+        (opening && (await this.#reuse(conversationId, session, message.args.url as string, abort.signal))) ||
+        (await session.call(message.tool, message.args, { signal: abort.signal }));
       if (opensFirstTab(message.tool, message.args, result) && !abort.signal.aborted) {
-        // Outside agents almost always start with navigate: with no tab yet, open the page in a new one instead of
-        // spending a turn on the error.
+        // Outside agents almost always start with navigate: with no tab yet, the page goes in the user's tab when it
+        // already shows it, else in a new one, instead of spending a turn on the error.
         const { url, intent } = message.args as { url: string; intent?: unknown };
-        result = await session.call(
-          'tabs',
-          { action: 'open', url, ...(intent ? { intent } : {}) },
-          { signal: abort.signal },
-        );
+        result =
+          (await this.#reuse(conversationId, session, url, abort.signal)) ||
+          (await session.call(
+            'tabs',
+            { action: 'open', url, ...(intent ? { intent } : {}) },
+            { signal: abort.signal },
+          ));
       }
       if (call.stopped) {
         return fail('USER_STOPPED', 'The user pressed Stop in the browser. Do not continue this browser task.');

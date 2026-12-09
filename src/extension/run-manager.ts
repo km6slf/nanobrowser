@@ -8,6 +8,7 @@ import { agentSystemPrompt } from '@src/agent/prompt';
 import { toolsForRun } from '@src/agent/tools';
 import { assistantDisplay, toDisplay, userDisplay } from '@src/agent/display';
 import type { TranscriptEntry } from './bridge/protocol';
+import { samePage } from './bridge/sessions';
 import {
   activeBranch,
   appendEntry,
@@ -416,6 +417,32 @@ export class RunManager {
         }
       }
     }
+  }
+
+  /**
+   * The tab the user is looking at, for an outside agent that asks to open the page it already shows: it joins the
+   * agent's conversation (and its panel follows) instead of a new tab opening. Not a tab another conversation holds,
+   * nor one on a blocked site.
+   */
+  async reuseTabOutside(conversationId: string, url: string): Promise<number | null> {
+    const outside = this.#outside.get(conversationId);
+    const session = this.#sessions.get(conversationId);
+    if (!outside || !session) return null;
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (tab?.id === undefined || !tab.url || !samePage(tab.url, url)) return null;
+    if (session.hasTab(tab.id)) return tab.id;
+    const owner = await this.scope.conversationOf(tab.id);
+    if (owner && owner !== conversationId) return null;
+    const added = await this.scope.add(conversationId, tab.id, 'user');
+    if (!added.ok) return null;
+    try {
+      await session.share(tab.id);
+    } catch {
+      await this.scope.remove(conversationId, tab.id, { ungroup: true });
+      return null;
+    }
+    await this.scope.status(conversationId, 'running', outside.client);
+    return tab.id;
   }
 
   /** A message the user typed in an outside agent's conversation goes to the agent's terminal. */
