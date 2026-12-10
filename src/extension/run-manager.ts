@@ -405,8 +405,9 @@ export class RunManager {
       capabilities: [],
       decideWrite: question => this.permissions.decide(this.#modes.get(conversationId) ?? 'ask', question),
       urlPolicy: { allow: [], deny: [], blocked: this.permissions.blockedSites() },
-      // The watching rule: a tab the agent opens comes forward only while the user is on the task's tabs.
-      reveal: () => this.scope.watching(conversationId),
+      // The watching rule: a tab the agent opens comes forward only while the user is on the task's tabs. The task's
+      // first tab comes forward too: the user just gave the task and expects to see it start.
+      reveal: async () => (await this.scope.tabsOf(conversationId)).length === 0 || this.scope.watching(conversationId),
       onTabJoined: (tabId, how) => {
         if (how === 'shared') return;
         void this.#outsideTab(conversationId, tabId).catch(() => undefined);
