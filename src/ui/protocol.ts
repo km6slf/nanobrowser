@@ -70,7 +70,8 @@ export type PanelCommand =
   | { type: 'rename'; conversationId: string; title: string }
   | { type: 'delete'; conversationId: string; closeAgentTabs?: boolean }
   /** Export as Markdown: answered with an `export` event to this panel. */
-  | { type: 'export'; conversationId: string }
+  /** With `requestId`, the Markdown comes back to that request (save or share) instead of being downloaded. */
+  | { type: 'export'; conversationId: string; requestId?: string }
   | { type: 'share-tab' | 'unshare-tab'; conversationId: string; tabId: number }
   /** "Screenshot of this tab": taken through the layer, answered with an `attached` event. */
   | { type: 'screenshot-tab'; tabId: number; conversationId: string | null }
@@ -231,7 +232,7 @@ export type PanelEventBody =
    * be connected), and whether it waits for a client to use the browser.
    */
   | { type: 'link'; client: string | null; connectable: boolean; waiting: boolean }
-  | { type: 'export'; conversationId: string; filename: string; markdown: string }
+  | { type: 'export'; conversationId: string; filename: string; markdown: string; requestId?: string }
   | { type: 'error'; message: string };
 
 export type PanelEvent = PanelEventBody & { seq: number; conversationId: string | null };

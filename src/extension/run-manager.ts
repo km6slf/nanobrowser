@@ -843,6 +843,7 @@ export class RunManager {
           conversationId: command.conversationId,
           filename: exportName(conversation),
           markdown: conversationMarkdown(conversation, await activeBranch(command.conversationId)),
+          ...(command.requestId ? { requestId: command.requestId } : {}),
         });
         return;
       }

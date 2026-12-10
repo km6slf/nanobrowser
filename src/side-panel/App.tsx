@@ -32,6 +32,7 @@ import { installTestHook } from './test-hook';
 import type { SavedShortcut } from '@src/store/shortcuts';
 import { useShortcuts } from '@src/ui/shortcuts';
 import { AutoNotice } from '@src/ui/auto-notice';
+import { SaveShareMenu } from './SaveShareMenu';
 import { HistoryIcon, LogoMark, NewChatIcon, SettingsIcon, SpinnerIcon, TerminalIcon } from '@src/ui/icons';
 import { websiteUrl } from '@src/ui/links';
 
@@ -59,11 +60,18 @@ function showTab(tabId: number): void {
 
 /** Saves text as a file from the panel, through an anchor's download. */
 function downloadText(filename: string, text: string): void {
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
+  downloadBlob(filename, new Blob([text], { type: 'text/markdown' }));
+}
+
+function downloadBlob(filename: string, data: Blob): void {
+  const url = URL.createObjectURL(data);
   const a = Object.assign(document.createElement('a'), { href: url, download: filename });
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+/** Save or share's requests for the conversation's Markdown, by request id. */
+const transcriptRequests = new Map<string, (transcript: { filename: string; markdown: string }) => void>();
 
 export function App() {
   useLanguage();
@@ -174,8 +182,15 @@ export function App() {
         installTestHook(tabId);
         created = new PanelClient(tabId);
         created.onEvent(event => {
-          // An export arrives as Markdown for this panel, and is saved as a file.
-          if (event.type === 'export') downloadText(event.filename, event.markdown);
+          // An export arrives as Markdown for this panel, and is saved as a file; one asked for by Save or share
+          // goes back to that request instead.
+          if (event.type === 'export') {
+            const waiting = event.requestId ? transcriptRequests.get(event.requestId) : undefined;
+            if (waiting) {
+              transcriptRequests.delete(event.requestId!);
+              waiting({ filename: event.filename, markdown: event.markdown });
+            } else downloadText(event.filename, event.markdown);
+          }
           dispatch(event);
         });
         created.subscribe();
@@ -389,6 +404,21 @@ export function App() {
             }>
             {state.link.waiting ? <SpinnerIcon /> : <TerminalIcon />}
           </IconButton>
+        ) : null}
+        {state.conversationId && client ? (
+          <SaveShareMenu
+            tabId={client.tabId}
+            title={conversation?.title || t('panel.newChat')}
+            download={downloadBlob}
+            transcript={() => {
+              const conversationId = state.conversationId!;
+              const requestId = crypto.randomUUID();
+              return new Promise(resolve => {
+                transcriptRequests.set(requestId, resolve);
+                client.send({ type: 'export', conversationId, requestId });
+              });
+            }}
+          />
         ) : null}
         <IconButton label={t('panel.newChat')} onClick={() => newChat(confirmNewChat)}>
           <NewChatIcon />

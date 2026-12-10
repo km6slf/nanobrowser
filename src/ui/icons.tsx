@@ -38,6 +38,14 @@ export const TerminalIcon = (p: IconProps) => (
   </Svg>
 );
 
+/** Save or share: a tray with an arrow leaving it. */
+export const ShareIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 15V3.5M7.5 8L12 3.5 16.5 8" />
+    <path d="M5 12.5v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6" />
+  </Svg>
+);
+
 /** History: a clock with an arrow turning back. */
 export const HistoryIcon = (p: IconProps) => (
   <Svg {...p}>
