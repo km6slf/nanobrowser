@@ -9,6 +9,7 @@ import { toolsForRun } from '@src/agent/tools';
 import { assistantDisplay, toDisplay, userDisplay } from '@src/agent/display';
 import { BRIDGE_MAX_PROMPT, type TranscriptEntry } from './bridge/protocol';
 import { sameSite } from './bridge/sessions';
+import { idlePause, outsideStatus } from './bridge/outside-status';
 import { HANDOVER_ACK, HANDOVER_START, handoverText, withoutHandover, type HandoverLine } from './bridge/handover';
 import {
   activeBranch,
@@ -148,6 +149,14 @@ export class RunManager {
       titled?: boolean;
       /** A chat the user connected: its earlier messages, not yet given to the agent. */
       context?: string;
+      /** Browser calls of the agent in progress. */
+      calls: number;
+      /** Whether the agent's terminal is working on a turn; null while the bridge program does not say. */
+      terminal: boolean | null;
+      /** The status last shown for the conversation. */
+      status: RunStatus;
+      /** Waits out a short pause before the conversation shows idle. */
+      idleTimer?: ReturnType<typeof setTimeout>;
     }
   >();
   /** The MCP bridge, once it started. */
@@ -269,12 +278,70 @@ export class RunManager {
     return null;
   }
 
+  /**
+   * An outside agent's conversation shows what the agent is doing: awaiting the user while a card is open, running
+   * while a browser call is in progress or its terminal works on a turn, and idle otherwise. Idle comes after a short
+   * pause, so the steps of one turn do not flicker it; when the terminal does not say when its turns end, the pause
+   * is longer, since the gaps between calls are all there is to go by.
+   */
+  async #updateOutside(conversationId: string): Promise<void> {
+    const outside = this.#outside.get(conversationId);
+    if (!outside) return;
+    const target = outsideStatus({
+      cards: this.broker.promptsOf(conversationId).length,
+      calls: outside.calls,
+      terminal: outside.terminal,
+    });
+    clearTimeout(outside.idleTimer);
+    outside.idleTimer = undefined;
+    if (target === 'idle' && outside.status !== 'idle') {
+      const pause = idlePause(outside.terminal);
+      outside.idleTimer = setTimeout(() => {
+        const current = this.#outside.get(conversationId);
+        if (current !== outside) return;
+        outside.idleTimer = undefined;
+        void this.#setOutsideStatus(conversationId, 'idle').catch(() => undefined);
+      }, pause);
+      return;
+    }
+    await this.#setOutsideStatus(conversationId, target);
+  }
+
+  /** One write for every place that shows an outside agent's status: the record, open panels, badge and border. */
+  async #setOutsideStatus(conversationId: string, status: RunStatus, force = false): Promise<void> {
+    const outside = this.#outside.get(conversationId);
+    if (outside) {
+      if (outside.status === status && !force) return;
+      outside.status = status;
+    }
+    const conversation = await updateConversation(conversationId, { status });
+    this.emit(conversationId, { type: 'run_status', status });
+    await this.scope.status(conversationId, status, outside?.client ?? conversation?.title ?? '');
+    void this.border.status(conversationId, status).catch(() => undefined);
+  }
+
+  /** A browser call of the outside agent began or ended. */
+  outsideCall(conversationId: string, delta: 1 | -1): void {
+    const outside = this.#outside.get(conversationId);
+    if (!outside) return;
+    outside.calls = Math.max(0, outside.calls + delta);
+    void this.#updateOutside(conversationId).catch(() => undefined);
+  }
+
+  /** The agent's terminal started or finished a turn (bridge programs that report it). */
+  outsideTerminal(conversationId: string, busy: boolean): void {
+    const outside = this.#outside.get(conversationId);
+    if (!outside) return;
+    outside.terminal = busy;
+    void this.#updateOutside(conversationId).catch(() => undefined);
+  }
+
   /** A card opened or closed: the run waits for the user while one is open. */
   async #waiting(conversationId: string, open: boolean): Promise<void> {
     const outside = this.#outside.get(conversationId);
     if (outside) {
       outside.waiting(open);
-      await this.scope.status(conversationId, open ? 'awaiting_user' : 'running', outside.client);
+      await this.#updateOutside(conversationId);
       const prompt = this.broker.promptsOf(conversationId).at(-1);
       if (open && prompt && !(await this.#inView(conversationId))) {
         await notifyNeeds(prompt, (await this.scope.tabsOf(conversationId))[0]);
@@ -400,7 +467,15 @@ export class RunManager {
       : await createConversation({ mode: 'ask', title: titleFrom(client) });
     const conversationId = conversation.id;
     this.#modes.set(conversationId, 'ask');
-    this.#outside.set(conversationId, { ...hooks, client, seen: new Set(), ...(taken ? { titled: true } : {}) });
+    this.#outside.set(conversationId, {
+      ...hooks,
+      client,
+      seen: new Set(),
+      calls: 0,
+      terminal: null,
+      status: 'idle',
+      ...(taken ? { titled: true } : {}),
+    });
     const session = createAgentSession(controller, {
       capabilities: [],
       decideWrite: question => this.permissions.decide(this.#modes.get(conversationId) ?? 'ask', question),
@@ -414,6 +489,9 @@ export class RunManager {
       },
     });
     this.#sessions.set(conversationId, session);
+    // Written at once: a connected chat may still say "done" from its last run. The call that opened the session
+    // makes it running next.
+    await this.#setOutsideStatus(conversationId, 'idle', true);
     if (taken) {
       for (const tabId of await this.scope.tabsOf(conversationId)) await session.share(tabId).catch(() => undefined);
       const lines: HandoverLine[] = [];
@@ -523,7 +601,8 @@ export class RunManager {
     await this.scope.add(conversationId, tabId, 'agent');
     const outside = this.#outside.get(conversationId);
     if (!outside) return;
-    await this.scope.status(conversationId, 'running', outside.client);
+    // A tab that joined shows the conversation's current status.
+    await this.scope.status(conversationId, outside.status, outside.client);
     if (outside.announced || (await this.#inView(conversationId))) return;
     outside.announced = true;
     await notifyOutside(conversationId, outside.client, tabId);
@@ -533,9 +612,10 @@ export class RunManager {
   async closeOutside(conversationId: string): Promise<void> {
     const outside = this.#outside.get(conversationId);
     if (!outside) return;
+    clearTimeout(outside.idleTimer);
     this.#outside.delete(conversationId);
     this.#emitLink(conversationId);
-    await this.scope.status(conversationId, 'idle', outside.client).catch(() => undefined);
+    await this.#setOutsideStatus(conversationId, 'idle').catch(() => undefined);
     this.broker.withdrawAll(conversationId);
     this.#modes.delete(conversationId);
     await this.#closeSession(conversationId);
@@ -598,7 +678,8 @@ export class RunManager {
       await this.scope.remove(conversationId, tab.id, { ungroup: true });
       return null;
     }
-    await this.scope.status(conversationId, 'running', outside.client);
+    // A tab that joined shows the conversation's current status.
+    await this.scope.status(conversationId, outside.status, outside.client);
     return found;
   }
 
@@ -1068,7 +1149,7 @@ export class RunManager {
       id: c.id,
       title: c.title,
       updatedAt: c.updatedAt,
-      status: c.status,
+      status: this.#shownStatus(c.id, c.status),
       agentTabs: 0,
       tabs: [] as number[],
     }));
@@ -1144,6 +1225,15 @@ export class RunManager {
     this.journal.forget(conversationId);
   }
 
+  /**
+   * The status a panel or Recent tasks shows: an open card always means the conversation waits for the user, whatever
+   * was stored, and an outside agent's conversation shows the agent's own status.
+   */
+  #shownStatus(conversationId: string, stored: RunStatus): RunStatus {
+    if (this.broker.promptsOf(conversationId).length) return 'awaiting_user';
+    return this.#outside.get(conversationId)?.status ?? stored;
+  }
+
   async snapshot(conversationId: string): Promise<PanelEventBody> {
     const conversation = (await getConversation(conversationId)) ?? null;
     const live = await getLive(conversationId);
@@ -1153,7 +1243,7 @@ export class RunManager {
       type: 'snapshot',
       conversation,
       entries: toDisplay(branch),
-      status: run?.status ?? 'idle',
+      status: this.#shownStatus(conversationId, run?.status ?? 'idle'),
       reason: run?.reason,
       ...(run ? { startedAt: run.startedAt } : {}),
       queue: this.#queues.get(conversationId) ?? [],

@@ -122,6 +122,10 @@ export interface BridgeHost {
   takeContext?(conversationId: string): string | null;
   /** The agent is about to work in this tab: while the user watches the task, it becomes the visible tab. */
   follow?(conversationId: string, tabId: number): Promise<void>;
+  /** A browser call began (+1) or ended (-1): the conversation shows running while one is in progress. */
+  call?(conversationId: string, delta: 1 | -1): void;
+  /** The agent's terminal started or finished a turn. */
+  terminal?(conversationId: string, busy: boolean): void;
 }
 
 /** Whether two addresses are on the same site: same scheme, host and port, over http or https. */
@@ -170,6 +174,8 @@ interface Entry {
   conversation: Promise<{ conversationId: string; session: Session }> | null;
   /** When it last used the browser, to choose the one a chat connects to. */
   used: number;
+  /** Whether its terminal works on a turn, as the program last said; undefined while it has not said. */
+  busy?: boolean;
 }
 
 interface Call {
@@ -243,6 +249,8 @@ export class BridgeSessions {
         return;
       case 'transcript':
         return this.#transcript(message.session, message.entries);
+      case 'activity':
+        return this.#activity(message.session, message.busy);
       case 'prompt.result':
         return this.#settlePrompt(message.id, {
           ok: message.ok,
@@ -259,6 +267,18 @@ export class BridgeSessions {
       this.#settlePrompt(id, { ok: false, message: 'The connection to the terminal closed.' });
     }
     await Promise.all([...this.#entries.keys()].map(id => this.#close(id)));
+  }
+
+  /**
+   * The terminal started or finished a turn. A session with no conversation yet keeps it for its first call: a turn
+   * that has not used the browser does not open a task in the side panel.
+   */
+  async #activity(id: string, busy: boolean): Promise<void> {
+    const entry = this.#entries.get(id);
+    if (!entry) return;
+    entry.busy = busy;
+    const opened = entry.conversation ? await entry.conversation.catch(() => null) : null;
+    if (opened && entry.busy === busy) this.deps.host.terminal?.(opened.conversationId, busy);
   }
 
   /** The agent's own conversation, shown in its conversation here (opened now if this comes before any call). */
@@ -359,6 +379,9 @@ export class BridgeSessions {
               call.stopped = true;
               call.abort.abort();
             }
+            // Stop ends the agent's turn in its terminal too, where the program can: the task shows running for the
+            // whole turn, so Stop must reach all of it.
+            if (this.#features.has('interrupt')) this.deps.send({ type: 'interrupt', session: id });
           },
           waiting: open => {
             for (const [callId, call] of this.#calls) {
@@ -404,8 +427,12 @@ export class BridgeSessions {
     };
     this.#calls.set(message.id, call);
     entry.used = (this.deps.now ?? Date.now)();
+    let counted: string | null = null;
     try {
       const { conversationId, session } = await this.#conversation(message.session, entry);
+      if (entry.busy !== undefined) this.deps.host.terminal?.(conversationId, entry.busy);
+      this.deps.host.call?.(conversationId, 1);
+      counted = conversationId;
       if (!isReadOnly(spec, message.args)) {
         this.deps.host.note(conversationId, stepNote(entry.client.client, message.tool, message.args));
       }
@@ -451,6 +478,7 @@ export class BridgeSessions {
     } finally {
       clearTimeout(call.timer);
       this.#calls.delete(message.id);
+      if (counted) this.deps.host.call?.(counted, -1);
     }
   }
 }

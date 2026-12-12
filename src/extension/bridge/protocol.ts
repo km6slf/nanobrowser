@@ -32,7 +32,7 @@ export const ProgramMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('welcome'),
     protocol: z.number().int(),
-    /** What the program offers beyond tool calls: 'transcript', 'prompt'. */
+    /** What the program offers beyond tool calls: 'transcript', 'prompt', 'activity'. */
     features: z.array(z.string().max(32)).max(16).default([]),
   }),
   z.object({ type: z.literal('ping') }),
@@ -50,6 +50,8 @@ export const ProgramMessageSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('cancel'), id }),
   /** The outside agent's conversation in its terminal, for the session's conversation here. Shown, never run. */
   z.object({ type: z.literal('transcript'), session: id, entries: z.array(TranscriptEntrySchema).max(200) }),
+  /** The agent's terminal started (busy) or finished a turn: the session's conversation shows running or idle. */
+  z.object({ type: z.literal('activity'), session: id, busy: z.boolean() }),
   /** Whether a message the user typed here reached the agent's terminal. */
   z.object({ type: z.literal('prompt.result'), id, ok: z.boolean(), message: z.string().max(500).optional() }),
 ]);
@@ -91,6 +93,8 @@ export type ExtensionMessage =
   | { type: 'session.opened'; session: string }
   /** The user typed a message in the session's conversation, for the outside agent. */
   | { type: 'prompt'; id: string; session: string; text: string }
+  /** Stop in the side panel: the program ends the agent's current turn in its terminal ('interrupt' feature). */
+  | { type: 'interrupt'; session: string }
   | { type: 'progress'; id: string; state: 'awaiting_user'; card: 'approve' | 'user_step' }
   | { type: 'result'; id: string; ok: true; content: ResultContent[]; receipt?: unknown }
   | { type: 'result'; id: string; ok: false; error: { code: string; message: string } };

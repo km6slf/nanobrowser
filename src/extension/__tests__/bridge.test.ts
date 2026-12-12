@@ -32,6 +32,12 @@ describe('bridge protocol', () => {
       protocol: 1,
       features: [],
     });
+    expect(parseProgramMessage('{"type":"activity","session":"s","busy":true}')).toEqual({
+      type: 'activity',
+      session: 's',
+      busy: true,
+    });
+    expect(parseProgramMessage('{"type":"activity","session":"s","busy":"yes"}')).toBeNull();
   });
 
   it('takes a transcript of user and assistant texts only, and bounded', () => {
@@ -329,6 +335,48 @@ describe('BridgeSessions', () => {
     const cut = hooks.prompt('still there?');
     await s.closeAll();
     expect((await cut).ok).toBe(false);
+  });
+
+  it('reports each browser call’s start and end, and the terminal’s turns once the session has a conversation', async () => {
+    const { s, fake } = sessions();
+    const activity: string[] = [];
+    fake.host.call = (id, delta) => void activity.push(`${id} call ${delta > 0 ? '+1' : '-1'}`);
+    fake.host.terminal = (id, busy) => void activity.push(`${id} terminal ${busy ? 'busy' : 'idle'}`);
+    await s.handle({ type: 'session.open', session: 'a', client: 'opencode' });
+    // A turn that has not used the browser opens no task: it is kept for the first call.
+    await s.handle({ type: 'activity', session: 'a', busy: true });
+    expect(fake.opened).toHaveLength(0);
+    expect(activity).toEqual([]);
+    await s.handle({ type: 'call', id: '1', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
+    expect(activity).toEqual(['c1 terminal busy', 'c1 call +1', 'c1 call -1']);
+    await s.handle({ type: 'activity', session: 'a', busy: false });
+    await s.handle({ type: 'activity', session: 'unknown', busy: true });
+    expect(activity.at(-1)).toBe('c1 terminal idle');
+    expect(activity).toHaveLength(4);
+  });
+
+  it('counts a refused call’s end too, so the task does not stay running', async () => {
+    const { s, fake } = sessions();
+    const calls: number[] = [];
+    fake.host.call = (_id, delta) => void calls.push(delta);
+    await s.handle({ type: 'session.open', session: 'a', client: 'opencode' });
+    fake.host.open = async () => {
+      throw new Error('no conversation');
+    };
+    await s.handle({ type: 'call', id: '1', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
+    expect(calls).toEqual([]);
+  });
+
+  it('asks the program to end the terminal’s turn on Stop, when it can', async () => {
+    const { s, sent, fake } = sessions();
+    await s.handle({ type: 'session.open', session: 'a', client: 'opencode' });
+    await s.handle({ type: 'call', id: '1', session: 'a', tool: 'read', args: {}, deadlineMs: 1000 });
+    const hooks = fake.opened[0]!.hooks;
+    hooks.stopped();
+    expect(sent.some(m => m.type === 'interrupt')).toBe(false);
+    s.setFeatures(['transcript', 'prompt', 'activity', 'interrupt']);
+    hooks.stopped();
+    expect(sent.filter(m => m.type === 'interrupt')).toEqual([{ type: 'interrupt', session: 'a' }]);
   });
 
   it('works in the user’s tab when it is on the same site, else opens a new one', async () => {
