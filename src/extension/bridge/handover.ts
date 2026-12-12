@@ -24,6 +24,10 @@ function line({ role, text }: HandoverLine): string {
   return `${role}: ${body}`;
 }
 
+/** Ends the block when it goes to the terminal on its own, at connect: the agent waits for the user's next message. */
+export const HANDOVER_ACK =
+  '[nanobrowser] Reply in one line that you have this chat, and wait for the user: their next message says what to do.';
+
 /** A message as the user typed it, without the block sent with it. */
 export function withoutHandover(text: string): string {
   const at = text.indexOf(`\n\n${HANDOVER_START}`);

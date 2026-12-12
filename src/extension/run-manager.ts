@@ -9,7 +9,7 @@ import { toolsForRun } from '@src/agent/tools';
 import { assistantDisplay, toDisplay, userDisplay } from '@src/agent/display';
 import { BRIDGE_MAX_PROMPT, type TranscriptEntry } from './bridge/protocol';
 import { sameSite } from './bridge/sessions';
-import { handoverText, withoutHandover, type HandoverLine } from './bridge/handover';
+import { HANDOVER_ACK, HANDOVER_START, handoverText, withoutHandover, type HandoverLine } from './bridge/handover';
 import {
   activeBranch,
   appendEntry,
@@ -489,6 +489,30 @@ export class RunManager {
       );
     }
     this.#emitLink(conversationId);
+    if (state === 'connected') await this.#handOverNow(conversationId);
+  }
+
+  /**
+   * A chat connected to a terminal session that is already open goes to the terminal at once, as a message there: the
+   * agent has it before its next reply, not only with its next browser result. When the terminal does not take it, it
+   * stays for the next result or the next message sent from the panel.
+   */
+  async #handOverNow(conversationId: string): Promise<void> {
+    const outside = this.#outside.get(conversationId);
+    const context = outside?.context;
+    if (!outside || !context) return;
+    outside.context = undefined;
+    const outcome = await outside.prompt(`${context}\n\n${HANDOVER_ACK}`).catch((error: unknown) => ({
+      ok: false,
+      message: error instanceof Error ? error.message : String(error),
+    }));
+    if (outcome.ok) return;
+    if (!outside.context) outside.context = context;
+    await this.#notice(
+      conversationId,
+      `${outside.client} gets this chat with its next browser step (${outcome.message ?? 'the terminal did not take it'}).`,
+      'info',
+    );
   }
 
   /**
@@ -527,6 +551,8 @@ export class RunManager {
     for (const item of entries) {
       if (outside.seen.has(item.id) || !item.text.trim()) continue;
       outside.seen.add(item.id);
+      // The connected chat sent on its own: the panel already shows the chat and says it is connected.
+      if (item.role === 'user' && item.text.trimStart().startsWith(HANDOVER_START)) continue;
       // A message sent with a connected chat's earlier messages is shown as the user typed it.
       const text = item.role === 'user' ? withoutHandover(item.text) : item.text;
       const entry = await appendEntry(conversationId, {

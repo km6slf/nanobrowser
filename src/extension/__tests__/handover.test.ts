@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { handoverText, withoutHandover } from '../bridge/handover';
+import { HANDOVER_ACK, HANDOVER_START, handoverText, withoutHandover } from '../bridge/handover';
 
 describe('handoverText', () => {
   it('gives the chat oldest first, saying only the user lines are the user’s words', () => {
@@ -33,5 +33,14 @@ describe('handoverText', () => {
 
   it('is null for a chat with no messages', () => {
     expect(handoverText([{ role: 'assistant', text: '  ' }])).toBeNull();
+  });
+});
+
+describe('the chat sent at connect', () => {
+  it('begins with the block start, so the panel leaves its echo out, and ends asking the agent to wait', () => {
+    const sent = `${handoverText([{ role: 'user', text: 'Review this page' }])!}\n\n${HANDOVER_ACK}`;
+    expect(sent.startsWith(HANDOVER_START)).toBe(true);
+    expect(sent.endsWith(HANDOVER_ACK)).toBe(true);
+    expect(HANDOVER_ACK).toMatch(/wait for the user/);
   });
 });
