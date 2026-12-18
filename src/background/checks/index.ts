@@ -38,6 +38,7 @@ import './panel-move-tab';
 import './model-config';
 import './model-picker';
 import './llm-live';
+import './bridge-scenario';
 import './canary-sweep';
 import './background-popup';
 import './capture-timing';
