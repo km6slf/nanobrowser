@@ -1,11 +1,25 @@
 // Attention: when a run needs the user, or finishes, while no panel of its conversation is in view, a system
 // notification says so. Its text is the extension's own words and a site the extension read from the tab; never page or
-// model text. A click brings the run's tab to the front. Notifications need a permission the user may not have allowed
-// yet; without it, the toolbar badge is the only signal.
+// model text. A click opens the side panel on the run's tab and brings the tab to the front. Notifications need a
+// permission the user may not have allowed yet; without it, the toolbar badge is the only signal.
 import { siteOf } from '@src/browser-control';
 import type { OpenPrompt } from '@src/ui/protocol';
 
-const tabOfNotification = new Map<string, number>();
+/**
+ * A notification's id carries its tab: the click must open the panel synchronously, inside the user's gesture, and the
+ * worker may have stopped and started again since the notification was shown, so no lookup can come before it.
+ */
+export function notificationId(base: string, tabId: number | undefined): string {
+  return tabId === undefined ? base : `${base}@tab${tabId}`;
+}
+
+export function tabOfNotificationId(id: string): number | undefined {
+  const match = /@tab(\d+)$/.exec(id);
+  return match ? Number(match[1]) : undefined;
+}
+
+/** What the last click on a notification did, for checking by hand (the worker's storage.session). */
+export const NOTIFY_CLICK_KEY = 'nb.notifyClick';
 
 const NEEDS: Record<string, (site: string) => string> = {
   'write-card': site => `Nanobrowser asks before it changes something on ${site}.`,
@@ -54,11 +68,15 @@ export async function notifyFinished(conversationId: string, ok: boolean, tabId:
   );
 }
 
-async function show(id: string, message: string, tabId: number | undefined): Promise<void> {
+async function show(base: string, message: string, tabId: number | undefined): Promise<void> {
   if (!globalThis.chrome?.notifications) return;
-  if (tabId !== undefined) tabOfNotification.set(id, tabId);
   await chrome.notifications
-    .create(id, { type: 'basic', iconUrl: chrome.runtime.getURL('/icon-128.png'), title: 'Nanobrowser', message })
+    .create(notificationId(base, tabId), {
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('/icon-128.png'),
+      title: 'Nanobrowser',
+      message,
+    })
     .catch(() => undefined);
 }
 
@@ -67,14 +85,29 @@ export function clearNotification(id: string): void {
 }
 
 function onClicked(id: string): void {
-  const tabId = tabOfNotification.get(id);
+  const tabId = tabOfNotificationId(id);
   clearNotification(id);
   if (tabId === undefined) return;
-  // A click is a user gesture: the panel may open here (it is not known whether Chrome accepts it).
-  chrome.sidePanel.open({ tabId }).catch(() => undefined);
-  void chrome.tabs.update(tabId, { active: true }).then(tab => {
-    if (tab?.windowId !== undefined) void chrome.windows.update(tab.windowId, { focused: true });
-  });
+  // A click is a user gesture: the panel opens here, synchronously, as on a click on the toolbar icon. The tab has no
+  // panel until one is enabled on it (the manifest sets no default path), so it is enabled first, as openPanel does.
+  void chrome.sidePanel.setOptions({ tabId, path: 'sidepanel.html', enabled: true });
+  const record = (opened: boolean, error?: string) =>
+    void chrome.storage?.session
+      ?.set({ [NOTIFY_CLICK_KEY]: { at: new Date().toISOString(), tabId, opened, ...(error ? { error } : {}) } })
+      .catch(() => undefined);
+  chrome.sidePanel
+    .open({ tabId })
+    .then(() => record(true))
+    .catch(error => {
+      console.warn('[notify] the side panel did not open from the notification', error);
+      record(false, error instanceof Error ? error.message : String(error));
+    });
+  void chrome.tabs
+    .update(tabId, { active: true })
+    .then(tab => {
+      if (tab?.windowId !== undefined) void chrome.windows.update(tab.windowId, { focused: true });
+    })
+    .catch(() => undefined);
 }
 
 /** The click listener, once chrome.notifications exists: when the worker starts, or when the user allows it later. */
