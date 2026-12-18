@@ -120,6 +120,15 @@ defineCheck({
       assert(conversations.length >= 1, 'the outside conversation is in Recent tasks');
       conversationId = conversations[0]!.id;
 
+      // The task's first tab, with no panel of it in view, brings a notification whose click opens the panel there:
+      // its id names that tab, so the click works after the worker has slept.
+      const shown = Object.keys((await chrome.notifications?.getAll?.()) ?? {});
+      report.notification = shown.find(id => id.startsWith(`outside-${conversationId}`)) ?? 'none';
+      assert(
+        report.notification === `outside-${conversationId}@tab${tabId}`,
+        `the notification names the task's tab: ${shown.join(', ') || 'none shown'}`,
+      );
+
       // A write the policy asks about: a card in the conversation, declined, then approved.
       const find = await call('find', { tabId, role: 'button', name: 'Submit feedback' });
       const ref = /\[([a-z]+\d+)\]/.exec(text(find))?.[1];
