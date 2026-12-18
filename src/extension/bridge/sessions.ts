@@ -184,6 +184,21 @@ interface Call {
   abort: AbortController;
   timer: ReturnType<typeof setTimeout>;
   stopped: boolean;
+  /** The call ran past its budget (not cancelled by the program or stopped by the user). */
+  timedOut: boolean;
+}
+
+/**
+ * A call that ran past its budget, as an error the agent can act on. It starts as the program's own deadline message
+ * does, so the program passes it on as it is.
+ */
+export function budgetError(tool: string, deadlineMs: number): { code: 'TIMEOUT'; message: string } {
+  return {
+    code: 'TIMEOUT',
+    message:
+      `The browser did not answer within ${Math.round(deadlineMs / 1000)} s: the ${tool} call ran past its budget ` +
+      'and was stopped. If it acted on the page, the action may have taken effect; look at the page before trying again.',
+  };
 }
 
 export class BridgeSessions {
@@ -359,6 +374,11 @@ export class BridgeSessions {
     }
   }
 
+  #timeOut(call: Call): void {
+    call.timedOut = true;
+    call.abort.abort();
+  }
+
   #end(callId: string, call: Call): void {
     clearTimeout(call.timer);
     call.abort.abort();
@@ -387,7 +407,7 @@ export class BridgeSessions {
             for (const [callId, call] of this.#calls) {
               if (call.session !== id) continue;
               clearTimeout(call.timer);
-              call.timer = setTimeout(() => call.abort.abort(), open ? BRIDGE_MAX_DEADLINE_MS : call.deadlineMs);
+              call.timer = setTimeout(() => this.#timeOut(call), open ? BRIDGE_MAX_DEADLINE_MS : call.deadlineMs);
               if (open) this.deps.send({ type: 'progress', id: callId, state: 'awaiting_user', card: 'approve' });
             }
           },
@@ -422,8 +442,10 @@ export class BridgeSessions {
       session: message.session,
       deadlineMs: message.deadlineMs,
       abort,
-      timer: setTimeout(() => abort.abort(), message.deadlineMs),
+      // The closure runs later, once `call` exists.
+      timer: setTimeout(() => this.#timeOut(call), message.deadlineMs),
       stopped: false,
+      timedOut: false,
     };
     this.#calls.set(message.id, call);
     entry.used = (this.deps.now ?? Date.now)();
@@ -461,7 +483,11 @@ export class BridgeSessions {
         return fail('USER_STOPPED', 'The user pressed Stop in the browser. Do not continue this browser task.');
       }
       if (abort.signal.aborted && !result.ok) {
-        return fail('CANCELLED', 'The call was cancelled or ran past its deadline.');
+        if (call.timedOut) {
+          const e = budgetError(message.tool, call.deadlineMs);
+          return fail(e.code, e.message);
+        }
+        return fail('CANCELLED', 'The program cancelled the call.');
       }
       // A chat the user connected: its earlier messages go once, with the first result that worked.
       const context = result.ok ? this.deps.host.takeContext?.(conversationId) : null;
@@ -474,6 +500,10 @@ export class BridgeSessions {
     } catch (error) {
       if (call.stopped)
         return fail('USER_STOPPED', 'The user pressed Stop in the browser. Do not continue this browser task.');
+      if (call.timedOut) {
+        const e = budgetError(message.tool, call.deadlineMs);
+        return fail(e.code, e.message);
+      }
       fail(abort.signal.aborted ? 'CANCELLED' : 'INTERNAL', error instanceof Error ? error.message : String(error));
     } finally {
       clearTimeout(call.timer);

@@ -216,7 +216,11 @@ describe('BridgeSessions', () => {
       fake.opened[0].hooks.waiting(false);
       await vi.advanceTimersByTimeAsync(600);
       await running;
-      expect(sent.at(-1)).toMatchObject({ id: '1', ok: false, error: { code: 'CANCELLED' } });
+      // Past its budget once the card closed: an error that says so, not a cancellation.
+      expect(sent.at(-1)).toMatchObject({ id: '1', ok: false, error: { code: 'TIMEOUT' } });
+      expect((sent.at(-1) as { error: { message: string } }).error.message).toMatch(
+        /^The browser did not answer within 1 s: the click call ran past its budget/,
+      );
     } finally {
       vi.useRealTimers();
     }
