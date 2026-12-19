@@ -98,6 +98,21 @@ describe('the loop', () => {
     expect(last.message.parts[0]).toEqual({ type: 'text', text: 'All done.' });
   });
 
+  it("ends with done when T-Inkling writes the finish call in its own format as text, after an action", async () => {
+    const text =
+      'done<|content_invoke_tool_json|>{"name":"done","args":{"outcome":"success","summary":"Added the mug."}}';
+    const { c, loop } = await setup([{ toolCalls: [call('click', { target: { ref: 'a1' } }, 'a')] }, { text }]);
+    const end = await loop.run();
+    // One turn for the click, one for the call: no note asking for done, no third turn.
+    expect(end).toMatchObject({ status: 'done', outcome: 'success', summary: 'Added the mug.', turns: 2 });
+    const shown = (await activeBranch(c.id)).flatMap(e =>
+      e.type === 'message' && e.message.role === 'assistant'
+        ? e.message.parts.flatMap(p => (p.type === 'text' ? [p.text] : []))
+        : [],
+    );
+    expect(shown).toEqual(['Added the mug.']);
+  });
+
   it('stores when the run began with each reply, for the activity block', async () => {
     const startedAt = '2026-10-08T10:00:00.000Z';
     const { c, loop } = await setup([{ toolCalls: [call('snapshot', {}, 'a')] }, done()], new FakeLayer(), {

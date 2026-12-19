@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { withoutTextDone } from '../text-calls';
+import { textDoneCall, withoutTextDone } from '../text-calls';
 
 describe('withoutTextDone', () => {
   it('takes a finish call written as text off the end of a reply', () => {
@@ -26,5 +26,33 @@ describe('withoutTextDone', () => {
       'Call done(success, "x") when you finish, then explain.',
     );
     expect(withoutTextDone('done(success, "only this")')).toBe('done(success, "only this")');
+  });
+});
+
+describe('textDoneCall', () => {
+  const marked = (args: unknown, name = 'done') =>
+    `${name}<|content_invoke_tool_json|>${JSON.stringify({ name, args })}`;
+
+  it("takes T-Inkling's finish call in its own format as the call, with the text before it", () => {
+    expect(textDoneCall(marked({ outcome: 'success', summary: 'The beanie costs $18.50.' }))).toEqual({
+      before: '',
+      input: { outcome: 'success', summary: 'The beanie costs $18.50.' },
+    });
+    expect(textDoneCall(`It costs $18.50.\n\n${marked({ outcome: 'partial', summary: 'Price only.' })}`)).toEqual({
+      before: 'It costs $18.50.',
+      input: { outcome: 'partial', summary: 'Price only.' },
+    });
+    // Without the name before the marker, and with "arguments" as some templates write it.
+    expect(
+      textDoneCall('<|content_invoke_tool_json|>{"name":"done","arguments":{"outcome":"failed","summary":"No."}}'),
+    ).toEqual({ before: '', input: { outcome: 'failed', summary: 'No.' } });
+  });
+
+  it('leaves other calls, broken JSON and plain text alone', () => {
+    expect(textDoneCall(marked({ ref: 'a12' }, 'click'))).toBeNull();
+    expect(textDoneCall(marked({ outcome: 'maybe', summary: 'x' }))).toBeNull();
+    expect(textDoneCall('done<|content_invoke_tool_json|>{"name":"done","args":{')).toBeNull();
+    expect(textDoneCall('The answer is 42.')).toBeNull();
+    expect(textDoneCall('done(success, "x")')).toBeNull();
   });
 });

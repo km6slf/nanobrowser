@@ -20,7 +20,7 @@ import { contextThreshold, elisionChunk, hardLimit, planElision } from './elisio
 import { runCompaction, runShorten } from './compaction';
 import { attachmentBytes, attachmentParts, readAttachment } from './attachments';
 import { learnFrom, turnEffort } from './run';
-import { withoutTextDone } from './text-calls';
+import { textDoneCall, withoutTextDone } from './text-calls';
 import type { ResolvedModel } from './run';
 import { allTools, DONE_TOOL, kindOf, PAGE_ACTIONS } from './tools';
 import type { AgentTool, ToolKind } from './tools';
@@ -909,8 +909,15 @@ export class AgentLoop {
       this.#reported = { input: reply.usage.input, chars: request.chars };
     }
     const parts: MessagePart[] = [];
-    // A finish call some models write out as text, with no real call, is not shown or kept.
-    if (reply.text && !reply.toolCalls.length) reply.text = withoutTextDone(reply.text);
+    // A finish call some models write out as text, with no real call, is not shown or kept. One written in full in a
+    // model's own tool-call format is made the call it is.
+    if (reply.text && !reply.toolCalls.length) {
+      const call = textDoneCall(reply.text);
+      if (call) {
+        reply.text = call.before;
+        reply.toolCalls = [{ toolCallId: `text-done-${id}`, toolName: 'done', input: call.input }];
+      } else reply.text = withoutTextDone(reply.text);
+    }
     if (reply.text) parts.push({ type: 'text', text: reply.text });
     if (reply.finish !== 'aborted' && !reply.error) {
       for (const c of reply.toolCalls) {
